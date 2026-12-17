@@ -13,6 +13,8 @@
 #include <nvlstm_inf/cuda_helpers.cuh>
 #include <utility>
 
+#include "test_models.h"
+
 #ifndef TEST_RESOURCES_DIR
 #error "Define TEST_RESOURCES_DIR"
 #endif
@@ -54,7 +56,7 @@ class PingPongModelParamTest : public PingPongModelTest, public ::testing::WithP
 TEST_F(PingPongModelTest, Construct) {
   if (device_count_ == 0) GTEST_SKIP();
 
-  auto path = std::filesystem::path(TEST_RESOURCES_DIR) / "lstm_s";
+  auto path = std::filesystem::path(TEST_RESOURCES_DIR) / test::ModelS();
   ASSERT_TRUE(std::filesystem::exists(path));
   ModelDef model_def{path.c_str(), true};  // skip_weights=true for pingpong
   ModelConfig config{};
@@ -73,12 +75,12 @@ void TestLstmS(CudaEnv &cuda_env, std::uint32_t batch_size, float abs_error) {
   if (cuda_env.DeviceCount() == 0) GTEST_SKIP();
 
   auto const test_resources_path = std::filesystem::path(TEST_RESOURCES_DIR);
-  ModelDef model_def{(test_resources_path / "lstm_s").c_str(), true};  // skip_weights=true for pingpong
+  ModelDef model_def{(test_resources_path / test::ModelS()).c_str(), true};  // skip_weights=true for pingpong
   ModelConfig config{};
   config.algorithm = ModelConfig::Algo::PingPongPersistent;
 
   PingPongModelPersistent<T> model{cuda_env, model_def, batch_size, config};
-  auto const data = util::Tensor32::Load(test_resources_path / "lstm_s.npy");
+  auto const data = util::Tensor32::Load(test_resources_path / (test::ModelS() + ".npy"));
 
   auto const num_features = model_def.NumFeatures();
   ASSERT_EQ(data.Shape().at(1), num_features);
@@ -143,13 +145,13 @@ TEST_F(PingPongModelPersistentTest, InferenceLstmS) {
   if (device_count_ == 0) GTEST_SKIP();
 
   auto const test_resources_path = std::filesystem::path(TEST_RESOURCES_DIR);
-  ModelDef model_def{(test_resources_path / "lstm_s").c_str(), true};  // skip_weights=true for pingpong
+  ModelDef model_def{(test_resources_path / test::ModelS()).c_str(), true};  // skip_weights=true for pingpong
 
   auto constexpr batch_size = 1;
   ModelConfig config{};
   config.algorithm = ModelConfig::Algo::PingPongPersistent;
   PingPongModelPersistent<float> model{*cuda_env_, model_def, batch_size, config};
-  auto const data = util::Tensor32::Load(test_resources_path / "lstm_s.npy");
+  auto const data = util::Tensor32::Load(test_resources_path / (test::ModelS() + ".npy"));
 
   auto const num_features = model_def.NumFeatures();
 

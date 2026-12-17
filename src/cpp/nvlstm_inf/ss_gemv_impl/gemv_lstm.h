@@ -17,6 +17,7 @@
 #include <math.h>
 #include <stdio.h>
 
+#include "../host_fence.h"
 #include "kernel_params.h"
 
 namespace nvidia::quant::lowlat_infer::ssgemv {
@@ -49,6 +50,8 @@ namespace cpu_pingpong_handles {
 
 template <typename datatype_t>
 inline void signal_atomic_release(datatype_t* x, datatype_t val) {
+  // x is in host memory that a GPU may read over PCIe: the stores before it (the step's input) first
+  nvidia::quant::lowlat_infer::DeviceVisibleStoreFence();
   std::atomic_ref<datatype_t> flag(*x);
   flag.exchange(val, std::memory_order_release);
 }

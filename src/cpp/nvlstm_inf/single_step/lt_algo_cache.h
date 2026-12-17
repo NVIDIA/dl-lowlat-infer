@@ -14,10 +14,10 @@
 //   <device> <sm_count> <lt_version> <dtype> <compute> <m> <n> <k> <workspace> <w0> ... <w7>
 // where <device> is the CUDA device name with spaces replaced by '_', <sm_count> the SMs the GEMM runs on (the
 // device's, or its green context's when it runs on a part of the device), <dtype>/<compute> are the cudaDataType_t
-// and cublasComputeType_t values, and w0..w7 are the opaque words of cublasLtMatmulAlgo_t in hex.  Lines starting with
+// and cublasComputeType_t values, and w0..w7 are the opaque words of cublasLtMatmulAlgo_t in hex. Lines starting with
 // '#' are comments.
 //
-// The key deliberately excludes leading dimensions: the model's pitches differ from the tuner's.  A reader must run
+// The key deliberately excludes leading dimensions: the model's pitches differ from the tuner's. A reader must run
 // cublasLtMatmulAlgoCheck against its own descriptors and keep its heuristic pick when the check fails.
 
 #include <algorithm>

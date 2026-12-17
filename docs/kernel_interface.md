@@ -120,7 +120,8 @@ See ModelSingleStepBase.cuh for implementation details.
 ### ModelPersistentBase (Persistent Timing)
 
 [`ModelPersistentBase`](../src/cpp/nvlstm_inf/ModelPersistentBase.cuh) provides the base for persistent timing models where
-kernels are launched once during initialization and remain alive throughout the benchmark. CPU-GPU synchronization uses
+kernels are launched once and kept alive (`ModelAsSingleStepGemv`) or launched per inference with the weights loaded
+before the timed step (`ModelSingleStepGemv`). CPU-GPU synchronization uses
 atomic operations and spinning loops for minimal latency.
 
 **Key characteristics**:
@@ -135,11 +136,9 @@ Current implementations:
 
 * **ModelSingleStep** ([ModelSingleStep.cuh](../src/cpp/nvlstm_inf/ModelSingleStep.cuh)) - Default single-step implementation using cuBLAS (extends ModelSingleStepBase). Resets hidden/cell states to 0 at each sliding window shift.
 * **ModelSingleStep (Streaming)** - Streaming variant of ModelSingleStep selected via `SingleStepStreaming` algorithm. Preserves hidden/cell states across sliding window shifts for continuous inference. cuBLAS-based implementation (extends ModelSingleStepBase).
-* **ModelSingleStepGemv** ([ModelSingleStepGemv.cuh](../src/cpp/nvlstm_inf/ModelSingleStepGemv.cuh)) - Persistent timing using custom GEMV kernels (extends ModelPersistentBase)
-* **ModelAsSingleStepGemv** ([ModelAsSingleStepGemv.cuh](../src/cpp/nvlstm_inf/ModelAsSingleStepGemv.cuh)) - Advanced persistent timing with pre-launched kernels (extends ModelPersistentBase)
+* **ModelSingleStepGemv** ([ModelSingleStepGemv.cuh](../src/cpp/nvlstm_inf/ModelSingleStepGemv.cuh)) - Persistent timing using custom GEMV kernels, launched per inference: `lstm_l` always, `lstm_s` / `lstm_m` with more instances than stay resident (extends ModelPersistentBase)
+* **ModelAsSingleStepGemv** ([ModelAsSingleStepGemv.cuh](../src/cpp/nvlstm_inf/ModelAsSingleStepGemv.cuh)) - Advanced persistent timing with kernels launched once and kept spinning: `lstm_s` and `lstm_m` (extends ModelPersistentBase)
 * **PingPongModelPersistent** ([PingPongModelPersistent.cuh](../src/cpp/nvlstm_inf/PingPongModelPersistent.cuh)) - Baseline ping-pong model for measurements (extends ModelPersistentBase)
-
-**Note**: Future work will add streaming support to persistent kernel implementations.
 
 ## Persistent Kernel Interface
 
@@ -173,7 +172,8 @@ Defined in [ss_gemv_impl/kernel_params.h](../src/cpp/nvlstm_inf/ss_gemv_impl/ker
 
 ### Parameter Population
 
-Parameters are populated in the `InitParams()` method (ModelAsSingleStepGemv.cu):
+Parameters are populated in the `InitParams()` methods (ModelAsSingleStepGemv.cu, and ModelSingleStepGemv.cu for the
+models launched per inference):
 
 1. **Weights and biases**: Point to device memory allocated during initialization
 2. **State buffers**: Point to last timestep position in state arrays (for single-step)
@@ -182,8 +182,23 @@ Parameters are populated in the `InitParams()` method (ModelAsSingleStepGemv.cu)
 
 ### Kernel Launch
 
-Kernels are launched once with populated parameters via `run_lstm_s_bpt()`, `run_lstm_m_tbc_t()`, `run_lstm_l_dev_t()`
-functions in [gemv_lstm.h](../src/cpp/nvlstm_inf/ss_gemv_impl/gemv_lstm.h).
+Kernels are launched with populated parameters via the functions in
+[gemv_lstm.h](../src/cpp/nvlstm_inf/ss_gemv_impl/gemv_lstm.h):
+
+* `lstm_s` and `lstm_m` always spinning (`ModelAsSingleStepGemv`: up to 32 instances of `lstm_s`, 16 of `lstm_m`, 8 on
+  compute capability 9.x to 11.x) are launched once: FP16 in a build with `USE_FP16_REG_KERNELS` (the default) with
+  `run_lstm_s_fp16_reg_t()` and `run_lstm_m_fp16_reg_t()` (`lstm_m` if the CTAs of all its instances fit the device),
+  otherwise with `run_lstm_s_bpt()` and `run_lstm_m_tbc_t()`.
+* `lstm_s` and `lstm_m` with more instances are launched once per inference (`ModelSingleStepGemv`), always with
+  `run_lstm_s_bpt()` and `run_lstm_m_tbc_t()`, also in a build with `USE_FP16_REG_KERNELS`.
+* `lstm_l` is launched once per inference: FP16 in a build with `USE_FP16_REG_KERNELS` with `run_lstm_l_fp16_reg_t()` if
+  its CTAs fit the device, otherwise with `run_lstm_l_dev_t()`.
+
+A register kernel runs only a model of exactly the sizes the build has for it (`FP16_REG_LSTM_S_DIMS`,
+`FP16_REG_LSTM_M_DIMS`, `FP16_REG_LSTM_L_DIMS`, from `LSTM_<S|M|L>_NUM_*`); otherwise the other kernel of its list item
+runs.
+`run_lstm_m_tbc_t()` needs one cluster per instance on the device at once: if they do not fit, nvLstmInf stops at
+startup (a failed `StateCheck`) before it launches any kernel.
 
 See [persistent_timing.md](persistent_timing.md) for details on CPU-GPU synchronization using these signals.
 

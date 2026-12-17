@@ -17,6 +17,7 @@
 #include "ModelAsSingleStepGemv.cuh"
 #include "ModelDef.h"
 #include "ModelInstance.cuh"
+#include "ModelRegistry.h"
 #include "ModelSingleStep.cuh"
 #include "ModelSingleStepGemv.cuh"
 #include "PingPongModelPersistent.cuh"
@@ -173,7 +174,11 @@ bool ModelInstance::Inference() {
   next_to_launch_ = NextModelIndex(idx_model);
   spsc_.NotifyConsumed();
   model_to_launch->PostLaunch();
-  result_->Reserve(batch_size);
+  // Reap the result as soon as it exists, before the bookkeeping below and the outer loop. Reap() takes launches in
+  // order, so a model whose Launch() returns with the output in place is stamped here unless an earlier launch is
+  // still unreaped; otherwise a later Loop() reaps it. Inline mode only: with a reaper thread, the reaper is the
+  // single producer.
+  if (reap_) Reap();
 
   // Distribute inputs to all sliding window models
   if (num_models_ > 1 && model_->Sliding()) {
@@ -212,6 +217,10 @@ bool ModelInstance::Loop(bool may_launch) {
   if (spsc_.TryConsume()) {
     auto const batch_size = model_->BatchSize();
     auto const idx_model = next_to_consume_;
+    // Grow the result buffer only after recording the finish time. If the buffer is full, growing it can copy all
+    // earlier results; before the stamp, that would inflate this result's latency. With inline reaping and other
+    // models in flight, the copy can still delay their next Reap() and inflate their latency.
+    result_->Reserve(batch_size);
     if (batch_size == 1) {
       result_->Add(output_[idx_model][0], ts_start_[idx_model][0], ts_stop_[idx_model]);
     } else {
@@ -259,8 +268,12 @@ bool ModelInstance::Loop(bool may_launch) {
 
 void ModelInstance::Reap() {
   auto const idx_model = next_to_reap_;
-  if (spsc_.CanProduce() && models_[idx_model]->OutputReady() && spsc_.TryProduce()) {
+  if (spsc_.CanProduce() && models_[idx_model]->OutputReady()) {
     ts_stop_[idx_model] = Clock::now();
+    // Call TryProduce() after recording the finish time to keep the cost of claiming a token out of the measured
+    // latency. It cannot fail here: the caller is the only producer (the inline thread or the reaper), so once
+    // CanProduce() holds, no other thread can take the token.
+    StateCheck(spsc_.TryProduce());
 #ifdef USE_NVTX
     nvtx_ranges_[idx_model].reset();
 #endif
@@ -305,6 +318,13 @@ std::unique_ptr<ModelInterface> MakeModel(
 
 std::unique_ptr<ModelInterface> ModelInstance::CreateModel(
     ModelDef const& model_def, CudaEnv& cuda_env, std::uint32_t batch_size, ModelConfig const& config) {
+  if (!config.extension.empty()) {
+    auto const* extension = FindModel(config.extension);
+    if (extension == nullptr) throw std::invalid_argument("no model extension " + config.extension + " is registered");
+    auto model = extension->create(model_def, cuda_env, batch_size, config);
+    if (!model) throw std::runtime_error("model extension " + config.extension + " returned no model");
+    return model;
+  }
   switch (config.Type()) {
     case ssgemv::DATA_TYPE_FP32:
       return MakeModel<float>(model_def, cuda_env, batch_size, config);

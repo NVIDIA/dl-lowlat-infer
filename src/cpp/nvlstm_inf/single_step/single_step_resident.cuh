@@ -62,7 +62,7 @@ class SingleStepResident {
 
   // Clears every window and the slots (the ready word to 0), then runs one pass per row of `inputs` (up to num_steps -
   // 1 rows of num_features, the first inputs of the stream), the last one publishing the states for step 0; with no
-  // rows step 0 gets the zero state (as ModelSingleStep after ClearHiddenState).  Waits.
+  // rows step 0 gets the zero state (as ModelSingleStep after ClearHiddenState). Waits.
   // Before Start() it launches the kernel for these passes and stops it again.
   void Init(float const* inputs, std::uint32_t rows);
 

@@ -23,32 +23,27 @@
 
 // clang-format off
 
-// on aarch64 we have to set it manually
-#if defined(__x86_64__) && not defined(__pcie__)
-#define __pcie__
-#endif
-
+// The signal protocol of the persistent kernels (docs/persistent_timing.md), the same as in
+// ss_gemv_impl/kernel_params.h: the switch protocol on every platform by default, which works over PCIe and over a
+// coherent link alike; -DDISABLE_ATOMIC_EXCHANGE=0 builds the device's atomic exchange instead (coherent systems only).
 #if not defined(DISABLE_ATOMIC_EXCHANGE)
-
-#if defined(__pcie__)
 #define DISABLE_ATOMIC_EXCHANGE 1
+#endif
+#if DISABLE_ATOMIC_EXCHANGE == 1 && not defined(SIGNAL_SWITCH_INIT_VALUE)
 #define SIGNAL_SWITCH_INIT_VALUE 1
-#else
-#define DISABLE_ATOMIC_EXCHANGE 0
-#endif
 #endif
 
+// The host CPU's architecture: the x86 intrinsics used on the host, or their Arm versions. Says nothing about how the
+// GPU is attached (CudaEnv::HostCoherent).
 #if defined(__aarch64__) || defined(_M_ARM64)
-#define AARCH64_GH 1
-
-#define GH_PAGED_INPUT 0
+#define HOST_ARM64 1
 
 // defined in util.cpp
 // can not inline, since neon is not supported in nvcc
 void _mm_stream_si64(long long *p, long long a);
 void _mm_sfence(void);
 #else
-#define AARCH64_GH 0
+#define HOST_ARM64 0
 #endif
 
 // Performance hints
@@ -102,6 +97,8 @@ inline std::vector<Scalar> LoadVector(std::filesystem::path const &path) {
 void SaveData(char const *filename, ShapeVector const &shape, Vector32 const &data);
 
 void SaveData(char const *filename, ShapeVector const &shape, std::vector<double> const &data);
+
+void SaveData(char const *filename, ShapeVector const &shape, std::vector<std::int32_t> const &data);
 
 template <typename T, typename A>
 std::vector<T, A> &EnsureCapacity(std::vector<T, A> &x, typename std::vector<T, A>::size_type capacity) {
@@ -351,13 +348,16 @@ class Semaphore {
     }
   }
 
+  // Fails only while the count is zero: a concurrent release() between the load and the exchange makes the exchange
+  // fail and reload the count, and the loop tries again.
   bool try_acquire(std::memory_order mo = std::memory_order_acq_rel) noexcept {
     auto count = count_.load(mo == std::memory_order_acq_rel ? std::memory_order_acquire : mo);
-    if (count) {
-      return count_.compare_exchange_strong(count, count - 1, mo);
-    } else {
-      return false;
+    while (count != 0) {
+      if (count_.compare_exchange_weak(count, count - 1, mo)) {
+        return true;
+      }
     }
+    return false;
   }
 
   [[nodiscard]] bool can_acquire(std::memory_order mo = std::memory_order_acquire) const { return count_.load(mo); }

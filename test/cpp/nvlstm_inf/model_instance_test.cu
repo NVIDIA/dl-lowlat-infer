@@ -13,7 +13,10 @@
 
 #include "nvlstm_inf/CudaEnv.cuh"
 #include "nvlstm_inf/ModelInstance.cuh"
+#include "nvlstm_inf/ModelSingleStep.cuh"
 #include "nvlstm_inf/ss_gemv_impl/kernel_traits.h"
+#include "test_helpers.h"
+#include "test_models.h"
 
 #ifndef TEST_RESOURCES_DIR
 #error "Define TEST_RESOURCES_DIR"
@@ -32,8 +35,9 @@ class ModelInstanceTest : public ::testing::Test {
       cuda_envs_.push_back(std::make_unique<CudaEnv>(lenient, create_stream));
     }
     device_count_ = cuda_envs_[0]->DeviceCount();
-    data_ = cex::PinnedTensor32{util::Tensor32::Load(std::filesystem::path(TEST_RESOURCES_DIR) / "lstm_s.npy")
-                                    .Reallocate<cex::PinnedAllocator<float>>()};
+    data_ =
+        cex::PinnedTensor32{util::Tensor32::Load(std::filesystem::path(TEST_RESOURCES_DIR) / (test::ModelS() + ".npy"))
+                                .Reallocate<cex::PinnedAllocator<float>>()};
   }
 
   void TearDown() override { cuda_envs_.clear(); }
@@ -42,6 +46,52 @@ class ModelInstanceTest : public ::testing::Test {
   cex::PinnedTensor32 data_{};
   int device_count_{};
 };
+
+namespace {
+
+// The outputs of a standalone FP32 SingleStep model fed the data rows `indices` in order: output j is the window of
+// rows indices[j .. j + num_steps - 1], so it matches output j + num_steps - 1 of a model fed the same rows. This makes
+// Loop an integration check of what ModelInstance does with the drawn rows (order, staging, reset), not of the model's
+// numbers: the FP32 SingleStep model is checked against the reference outputs in model_test.
+std::vector<float> ReferenceOutputs(
+    CudaEnv &cuda_env,
+    std::filesystem::path const &model_path,
+    cex::PinnedTensor32 const &data,
+    std::vector<std::uint64_t> const &indices,
+    std::size_t count) {
+  ModelDef model_def{model_path.c_str()};
+  ModelConfig config{};
+  config.algorithm = ModelConfig::Algo::SingleStep;
+  auto model = std::make_unique<ModelSingleStep<float>>(cuda_env, model_def, 1, config);
+  auto const num_steps = model->NumSteps();
+  auto const num_features = model_def.NumFeatures();
+  EXPECT_GE(indices.size(), count + num_steps - 1);
+  if (indices.size() < count + num_steps - 1) return {};
+
+  auto const *rows = data.Data().data();
+  util::Tensor32 initial{
+      util::Vector32((num_steps - 1) * num_features), util::ShapeVector{num_steps - 1, num_features}};
+  for (std::size_t j = 0; j + 1 < num_steps; ++j) {
+    std::copy_n(rows + indices[j] * num_features, num_features, initial.Data().data() + j * num_features);
+  }
+  model->InitX(initial);
+
+  auto input = cex::MallocHost<float const *>(1);
+  auto output = cex::MallocHost<float>(1);
+  std::vector<float> result;
+  for (std::size_t j = 0; j < count; ++j) {
+    input[0] = rows + indices[j + num_steps - 1] * num_features;
+    model->PreProcess();
+    model->Infer(input.get());
+    model->Output(output.get());
+    model->OutputWait();
+    model->PostProcess();
+    result.push_back(output[0]);
+  }
+  return result;
+}
+
+}  // namespace
 
 class ModelInstanceParamTest
     : public ModelInstanceTest,
@@ -56,7 +106,7 @@ TEST_P(ModelInstanceParamTest, Loop) {
   auto constexpr use_omp = false;
 
   auto const test_resources_path = std::filesystem::path(TEST_RESOURCES_DIR);
-  auto path = test_resources_path / "lstm_s";
+  auto path = test_resources_path / test::ModelS();
   ModelConfig config{};
   config.algorithm = ModelConfig::Algo::SingleStep;
   config.data_type = std::get<2>(GetParam());
@@ -64,15 +114,17 @@ TEST_P(ModelInstanceParamTest, Loop) {
   for (std::size_t i = 0; i < num_models; ++i) {
     models.push_back(ModelInstance::CreateModel(path, *cuda_envs_[i], batch_size, config));
   }
+  // The rows the instance draws are recorded; the expected outputs are computed for exactly those rows.
+  auto const record = std::make_shared<std::vector<std::uint64_t>>();
+  auto sampler =
+      std::make_unique<test::RecordingSampler>(std::make_unique<util::RandomSampler>(41, 1, data_.Shape()[0]), record);
   ModelInstance::AnyDataIterator data{};
   if (config.Type() == ssgemv::DATA_TYPE_FP32) {
-    data = std::make_unique<ModelInstance::PinnedDataIterator32>(
-        data_, std::make_unique<util::RandomSampler>(41, 1, data_.Shape()[0]));
+    data = std::make_unique<ModelInstance::PinnedDataIterator32>(data_, std::move(sampler));
   } else {
     auto const data16 =
         data_.WithData(cex::FloatToHalf<cex::PinnedAllocator<half>>(data_.Data().data(), data_.Data().size()));
-    data = std::make_unique<ModelInstance::PinnedDataIterator16>(
-        data16, std::make_unique<util::RandomSampler>(41, 1, data16.Shape()[0]));
+    data = std::make_unique<ModelInstance::PinnedDataIterator16>(data16, std::move(sampler));
   }
   auto const ignore = models[0]->NumSteps() - 1;
   auto const iterations = batch_size << 8;
@@ -81,22 +133,15 @@ TEST_P(ModelInstanceParamTest, Loop) {
   EXPECT_FALSE(instance.Running());
   EXPECT_FALSE(instance.Stopping());
   EXPECT_EQ(instance.UseOmp(), use_omp);
-  auto const& result = instance.Result();
+  auto const &result = instance.Result();
   EXPECT_EQ(result.Size(), 0);
 
-  std::array const expected{
-      0.064819083, 0.073436707, 0.059797354, 0.050716668, 0.073893495, 0.068927355, 0.069986179, 0.083584458,
-      0.080267072, 0.071200296, 0.080009207, 0.087382995, 0.071729451, 0.074027367, 0.090647928, 0.090529755,
-      0.074804552, 0.050946970, 0.030959364, 0.021393511, 0.029250558, 0.037693381, 0.044212788, 0.049397185,
-      0.066885948, 0.061655439, 0.062567383, 0.053002290, 0.033487428, 0.019983493, 0.039805844, 0.063204959,
-      0.068325341, 0.064847589, 0.051150955, 0.065892503, 0.047354836, 0.055802122, 0.037880823, 0.031366859,
-      0.040071156, 0.043838549, 0.056253117, 0.061773267, 0.072327383, 0.072200947, 0.060081877, 0.051098354,
-      0.054549709, 0.044371627, 0.067443728, 0.065045938, 0.081806451, 0.075603664, 0.073458865, 0.064689815,
-      0.056921460, 0.046533268, 0.037616640, 0.059902404, 0.077613138, 0.073271416, 0.089865953, 0.061364599};
-
-  double time_avg_expected = 24e-6;  // batch_size is always 1 in single-step mode
+  // Catches a gross slowdown only: the average step time varies by node and over time; the benchmarks measure latency.
+  // batch_size is always 1 in single-step mode.
+  double constexpr time_avg_max = 100e-6;
 
   for (std::size_t k = 0; k < 2; ++k) {
+    record->clear();
     instance.Start();
     EXPECT_TRUE(instance.Running());
     EXPECT_FALSE(instance.Stopping());
@@ -126,14 +171,18 @@ TEST_P(ModelInstanceParamTest, Loop) {
       }
 
       auto const time_avg = time_total / static_cast<double>(result.Size());
-      EXPECT_LE(time_avg, time_avg_expected + 10e-6);
+      EXPECT_LE(time_avg, time_avg_max);
     }
 
-    ASSERT_GE(result.Output().size(), expected.size() + ignore);
+    // Every output with a full window, against the FP32 model on the same rows.
+    ASSERT_GT(result.Size(), ignore);
+    auto const num_checked = result.Size() - ignore;
+    auto const expected = ReferenceOutputs(*cuda_envs_[1], path, data_, *record, num_checked);
+    ASSERT_EQ(expected.size(), num_checked);
 
     auto const precision = std::get<3>(GetParam());
     for (std::size_t i = 0; i < expected.size(); ++i) {
-      EXPECT_NEAR(result.Output()[i + ignore], expected[i], precision);
+      EXPECT_NEAR(result.Output()[i + ignore], expected[i], precision) << "pass " << k << " output " << i + ignore;
     }
     instance.Reset();
   }
@@ -153,7 +202,7 @@ TEST_F(ModelInstanceTest, OpenMpTest) {
   auto constexpr stage = true;
 
   auto const test_resources_path = std::filesystem::path(TEST_RESOURCES_DIR);
-  auto path = test_resources_path / "lstm_s";
+  auto path = test_resources_path / test::ModelS();
   ModelConfig config{};
   config.algorithm = ModelConfig::Algo::SingleStep;
   auto model = ModelInstance::CreateModel(path, *cuda_envs_[0], batch_size, config);

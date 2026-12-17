@@ -86,11 +86,7 @@ ModelAsSingleStepGemv<TData>::ModelAsSingleStepGemv(
   // Populate descriptor objects
   auto const num_units_gates = num_units_ * kNumGates;
 
-#if AARCH64_GH == 1
-  pinned_ref_out_ = cex::MallocPaged<float>(1);
-#else
-  pinned_ref_out_ = cex::MallocHost<float>(1);
-#endif
+  pinned_ref_out_ = cex::MallocShared<float>(1, cuda_env.HostCoherent());
 
   dev_input_weights_.resize(num_layers_);
   dev_biases_.resize(num_layers_);

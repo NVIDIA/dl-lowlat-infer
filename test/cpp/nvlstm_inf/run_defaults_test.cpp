@@ -48,6 +48,20 @@ TEST(RunDefaultsTest, Refused) {
   EXPECT_THROW(Refused(Choice::kOn, "opt", "does not fit", "the other path runs"), std::invalid_argument);
 }
 
+TEST(RunDefaultsTest, ResolveHostCoherent) {
+  auto const coherent = ResolveHostCoherent(Choice::kAuto, true);
+  EXPECT_TRUE(coherent.on);
+  EXPECT_EQ(coherent.note, "detected");
+  EXPECT_FALSE(ResolveHostCoherent(Choice::kAuto, false).on);
+
+  // the PCIe paths anywhere, coherent ones only where detected
+  auto const forced_off = ResolveHostCoherent(Choice::kOff, true);
+  EXPECT_FALSE(forced_off.on);
+  EXPECT_EQ(forced_off.note, "--host-coherent=0");
+  EXPECT_TRUE(ResolveHostCoherent(Choice::kOn, true).on);
+  EXPECT_THROW(ResolveHostCoherent(Choice::kOn, false), std::invalid_argument);
+}
+
 TEST(RunDefaultsTest, ResolveGdrcopy) {
   int checks = 0;
   auto const works = [&checks] {
@@ -89,4 +103,12 @@ TEST(RunDefaultsTest, ResolveStepsPerGraph) {
   EXPECT_THROW(ResolveStepsPerGraph(0, true), std::invalid_argument);
   EXPECT_THROW(ResolveStepsPerGraph(-2, true), std::invalid_argument);
   EXPECT_THROW(ResolveStepsPerGraph(2, false), std::invalid_argument);
+}
+
+TEST(RunDefaultsTest, OutputFilePrefix) {
+  EXPECT_EQ(OutputFilePrefix(std::nullopt, "lstm_s", "1"), "lstm_s.1.");
+  EXPECT_EQ(OutputFilePrefix(std::nullopt, "lstm_m", "4"), "lstm_m.4.");
+  EXPECT_EQ(OutputFilePrefix(std::string{"A.4.3."}, "lstm_s", "4"), "A.4.3.");
+  EXPECT_THROW(OutputFilePrefix(std::string{}, "lstm_s", "1"), std::invalid_argument);
+  EXPECT_THROW(OutputFilePrefix(std::string{"sub/dir."}, "lstm_s", "1"), std::invalid_argument);
 }

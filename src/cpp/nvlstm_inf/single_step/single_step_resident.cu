@@ -8,9 +8,9 @@
  */
 /* clang-format on */
 
+#include "../host_fence.h"
 #include "single_step_resident.cuh"
 #include "single_step_resident_kernel.cuh"
-
 #if GDRCOPY_AVAILABLE
 #include "../gdrcopy_util.h"
 #endif
@@ -68,6 +68,9 @@ struct SingleStepResident::Impl {
 #endif
     } else {
       cuda::atomic_ref<unsigned, cuda::thread_scope_system>(host_words[1]).store(arg, cuda::memory_order_relaxed);
+      // the go words are in pinned host memory that a GPU may read over PCIe: the input and the argument before the
+      // pass number the kernel waits on
+      DeviceVisibleStoreFence();
       cuda::atomic_ref<unsigned, cuda::thread_scope_system>(host_words[0]).store(next, cuda::memory_order_release);
     }
   }

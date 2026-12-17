@@ -18,23 +18,24 @@ barriers, or, on at most 8 CTAs in one thread block cluster, stored into every C
 | `gemv_lstm_fp16_reg_impl.cu` | the kernel, its launcher and the host protocol |
 
 With the CMake option `USE_FP16_REG_KERNELS` (on by default; `-DUSE_FP16_REG_KERNELS=OFF` keeps the other kernels),
-FP16 runs (`--precision=16 --algo=SingleStepGemv`) use it instead of the older kernels of `ss_gemv_impl/`: the
-single-block (`gemv_lstm_bp_impl.cu`), cluster (`gemv_lstm_tbc_impl.cu`) and device-wide (`gemv_lstm_dev_impl.cu`)
-kernels:
+FP16 runs (`--precision=16 --algo=SingleStepGemv`) use it instead of the kernels of `ss_gemv_impl/`: the block
+(`gemv_lstm_bp_impl.cu`), cluster (`gemv_lstm_tbc_impl.cu`) and device-wide (`gemv_lstm_dev_impl.cu`) kernels:
 
 - `lstm_s` on one CTA, resident (`ModelAsSingleStepGemv`), with the two host signals per step of the other persistent
   kernels (`AS_STATES_LD_BAR == 1`): the states are loaded between them, out of the timed step. With more than 32
-  instances, where `lstm_s` is launched per inference, it keeps the older single-block kernel.
+  instances, where `lstm_s` is launched per inference, it keeps the block kernel (`gemv_lstm_bp_impl.cu`).
 - `lstm_m` on 8 CTAs of 20 units in one cluster, resident (`ModelAsSingleStepGemv`), the hidden state through
   distributed shared memory, with the same two host signals per step: on the first, CTA 0 passes the states' release on,
   every CTA loads its states and acknowledges, and CTA 0 tells the host. The second, the go: with `--gdrcopy` on a
   staged run of a PCIe build, every CTA waits for it on the device signal word and reads the input from device memory
   itself; otherwise CTA 0 waits for it, reads the input and stores it into every other CTA's shared memory, which is
   their go (with `FP16_REG_M_DSMEM=0`, it sends the go word and the input as tagged words in global memory instead).
-  Used when the CTAs of all instances fit the device (`main.cu` decides); otherwise the cluster kernel.
+  Used when the CTAs of all instances fit the device (`main.cu` decides); otherwise, and when `lstm_m` is launched per
+  inference (more than 16 instances, 8 on compute capability 9.x to 11.x), the cluster kernel.
 - `lstm_l` on several CTAs, launched per inference (`ModelSingleStepGemv`): the states are loaded before the ready
-  signal. With `--gdrcopy` on a staged run (the default) of a PCIe build (`GDRCOPY_DEVICE_INPUT`), every CTA reads the
-  step's input from device memory; otherwise CTA 0 reads it and passes it on.
+  signal. With `--gdrcopy` on a staged run (the default) on a GPU attached over PCIe (decided at run time;
+  `-DGDRCOPY_DEVICE_INPUT=0|1` overrides), every CTA reads the step's input from device memory; otherwise CTA 0 reads
+  it and passes it on.
 - With the resident SingleStep precompute (a build with `USE_SINGLE_STEP_RESIDENT`, on by default there;
   `single_step/README.md`), `lstm_s` and `lstm_m` get one host signal per step instead of two: every CTA loads its
   states from the precompute's slot of the step's parity as soon as its ready word says they are published, before the
@@ -55,11 +56,11 @@ kernels:
   with `USE_FP16_REG_KERNELS`; in a build that leaves it out (`-DUSE_FP16_REG_L_GRAPH=OFF`, or `AUTO` on other
   platforms), none of it is compiled, and with it and `--lstm-l-in-graph=0` the kernels run as without it.
 
-FP32 and BF16 runs keep the other kernels. The configurations are in `kernel_params.h` (`FP16_REG_KERNEL_LSTM_S`,
-`FP16_REG_KERNEL_LSTM_M`, `FP16_REG_KERNEL_LSTM_L`); a header given with `MODEL_PARAMS_HEADER` can set other model sizes
-and `FP16_REG_*` knobs. For `lstm_m`, `FP16_REG_M_DSMEM=0` exchanges the hidden state as tagged words in global memory:
-not limited to one cluster, it allows more than 8 CTAs (`FP16_REG_M_UNITS_PER_CTA`), which for some larger models is
-faster than 8 CTAs in one cluster.
+FP32 runs keep the other kernels (the device-wide `lstm_l` kernel is FP16 only). The configurations are in
+`kernel_params.h` (`FP16_REG_KERNEL_LSTM_S`, `FP16_REG_KERNEL_LSTM_M`, `FP16_REG_KERNEL_LSTM_L`); a header given with
+`MODEL_PARAMS_HEADER` can set other model sizes and `FP16_REG_*` knobs. For `lstm_m`, `FP16_REG_M_DSMEM=0` exchanges the
+hidden state as tagged words in global memory: not limited to one cluster, it allows more than 8 CTAs
+(`FP16_REG_M_UNITS_PER_CTA`), which for some larger models is faster than 8 CTAs in one cluster.
 
 To check them, compare an FP16 run against an FP32 reference of the same inputs, as in the top-level README's "Sample
 usage":

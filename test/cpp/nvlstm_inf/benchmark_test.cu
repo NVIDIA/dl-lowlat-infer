@@ -13,6 +13,7 @@
 #include "nvlstm_inf/Benchmark.cuh"
 #include "nvlstm_inf/cuda_helpers.cuh"
 #include "nvlstm_inf/ss_gemv_impl/kernel_traits.h"
+#include "test_models.h"
 
 #ifndef TEST_RESOURCES_DIR
 #error "Define TEST_RESOURCES_DIR"
@@ -48,9 +49,9 @@ TEST_P(BenchmarkParamTest, Run) {
   auto const batch_size = std::get<1>(GetParam());
 
   auto const test_resources_path = std::filesystem::path(TEST_RESOURCES_DIR);
-  auto constexpr model_name = "lstm_s";
+  auto const model_name = test::ModelS();
   auto const path_model = test_resources_path / model_name;
-  auto const path_data = test_resources_path / (std::string(model_name) + ".npy");
+  auto const path_data = test_resources_path / (model_name + ".npy");
   ModelConfig config{};
   config.algorithm = ModelConfig::Algo::SingleStep;
   config.data_type = ssgemv::DATA_TYPE_FP32;

@@ -36,7 +36,7 @@ constexpr bool SKIP_B_LOADS = false;
 __forceinline__ __device__ float sigma_g(float in) { return __fdividef(1.f, (1.f + __expf(-in))); }
 __forceinline__ __device__ float sigma_c(float in) { return tanhf(in); }
 
-// Hides a value from the optimiser.  The compiler otherwise rematerialises cheap per-thread values (warp and lane
+// Hides a value from the optimiser. The compiler otherwise rematerialises cheap per-thread values (warp and lane
 // indices, precomputed fragment offsets) from threadIdx inside the hot loops instead of keeping them in registers; ncu
 // showed those recomputations as more than half of all executed instructions.
 template <typename T>
@@ -110,7 +110,7 @@ __forceinline__ __device__ int swizzled_offset(int row, int piece) {
   return row * ROW_BYTES + ((piece ^ (row & 7)) * 16);
 }
 
-// Accumulator geometry of one warp: NUM_M_TILES m16 tiles x N_TILES_PER_WARP n8 tiles.  The warps of a CTA form a
+// Accumulator geometry of one warp: NUM_M_TILES m16 tiles x N_TILES_PER_WARP n8 tiles. The warps of a CTA form a
 // K_GROUPS x N_GROUPS grid: the K_GROUPS warps of one n-group split the k16 steps of every K chunk between them, so a
 // warp loads its A fragments once per k step and reuses them for all of its n-tiles; the partial accumulators are
 // reduced across the K groups once per layer.
@@ -140,10 +140,10 @@ inline std::size_t fused_smem_bytes(
 }
 
 // One K segment through TMA: acc += W_slab[TILE_ROWS x kpad] * B[rows x kpad]^T, over this warp's share of every K
-// chunk.  Pipeline: full_bar[s] completes when the TMA copies of a chunk have landed
+// chunk. Pipeline: full_bar[s] completes when the TMA copies of a chunk have landed
 // (the producer arms it with the byte count); empty_bar[s] completes when every warp has finished reading the chunk.
 // Thread 0 is the producer: after its own warp has consumed chunk c it waits for the other warps to release the same
-// stage and refills it with chunk c + NUM_STAGES, so the other warps never block on a block-wide barrier.  The chunk
+// stage and refills it with chunk c + NUM_STAGES, so the other warps never block on a block-wide barrier. The chunk
 // counter runs across segments and layers so the barrier phases stay consistent.
 template <int UNITS_PER_CTA, int BLOCK_THREADS, int K_CHUNK, int NUM_STAGES, int K_GROUPS, typename AfterPrologue>
 __forceinline__ __device__ void fused_gemm_segment_tma(
