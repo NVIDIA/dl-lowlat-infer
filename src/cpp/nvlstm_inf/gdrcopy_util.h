@@ -183,8 +183,8 @@ namespace nvidia::quant::lowlat_infer::ssgemv::cpu_pingpong_handles {
 //   memory in InputImpl, fenced only with dmb ish by _mm_sfence) are ordinary cacheable stores, and the mapping is
 //   write-combining or device memory, which dmb ish does not order them against. Without it the kernel can see the
 //   signal first and run the step on the previous input.
-// - dsb st after: the signal write completes before the host goes on, rather than waiting in the write buffer (without
-//   it, P99 latency was about 20 us higher).
+// - dsb st after: the signal write completes before the host goes on, rather than waiting in the write buffer and
+//   delaying the kernel's start of the step.
 // gdr_copy_to_mapping fences only after a write-combining copy. On x86 the step's input itself goes through GDRCopy,
 // and its sfence orders it before the signal.
 template <typename datatype_t>

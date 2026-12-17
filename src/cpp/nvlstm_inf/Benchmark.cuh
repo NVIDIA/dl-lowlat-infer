@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -30,11 +31,13 @@ class Benchmark {
   enum class SamplerType {
     Random,
     Ring,
+    Extension,  // a sampler registered from outside the repository (ModelRegistry.h), by name
   };
 
   struct SamplerConfig final {
     std::uint64_t base_seed;
     SamplerType sampler_type = SamplerType::Random;
+    std::string extension;  // SamplerType::Extension: the registered sampler's name
   };
 
   Benchmark(

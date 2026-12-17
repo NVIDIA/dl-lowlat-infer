@@ -8,13 +8,13 @@
 // nvLstmSingleStepGemmTune: picks the fastest cublasLt algorithm for the input GEMM of layers >= 1 in the SingleStep
 // precompute, C[4U x steps] = W[4U x U] * X[U x steps] in half precision (U = units).
 //
-// In half precision ModelSingleStep runs this GEMM with cublasLt, the heuristic's first pick without workspace.  This
+// In half precision ModelSingleStep runs this GEMM with cublasLt, the heuristic's first pick without workspace. This
 // tool times a large candidate set, reports the winner next to that pick and cublasGemmEx and, with --cache=FILE,
-// writes it to a cache file (format in lt_algo_cache.h) when it beats the model's pick.  nvLstmInf reads the file with
+// writes it to a cache file (format in lt_algo_cache.h) when it beats the model's pick. nvLstmInf reads the file with
 // --lt-algo-cache=FILE.
 //
 // Candidates: the cublasLt heuristic list (--candidates N) and, with --exhaustive, every (algo id, tile, stages,
-// split-K, reduction scheme, swizzle) combination the library reports as valid for the shape.  All candidates get a
+// split-K, reduction scheme, swizzle) combination the library reports as valid for the shape. All candidates get a
 // quick timing, and the best few are re-timed inside a CUDA graph.
 //
 // --sms=N times everything on a green context of the SMs left after splitting off the device's other SMs, N when
@@ -83,7 +83,7 @@ struct Preset {
 };
 
 // The build's model sizes (ss_gemv_impl/kernel_params.h: the built-in ones, or MODEL_PARAMS_HEADER's), as nvLstmInf
-// runs them.  Anything else is given with --units/--steps.
+// runs them. Anything else is given with --units/--steps.
 constexpr Preset PRESETS[] = {
     {"lstm_s", LSTM_S_NUM_STEPS, LSTM_S_NUM_UNITS},
     {"lstm_m", LSTM_M_NUM_STEPS, LSTM_M_NUM_UNITS},
@@ -252,7 +252,7 @@ class Problem {
                CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
   }
 
-  // Average microseconds per call of `fn`, a handful of calls timed back to back (hot L2).  Returns <0 on failure.
+  // Average microseconds per call of `fn`, a handful of calls timed back to back (hot L2). Returns <0 on failure.
   template <typename Fn>
   float QuickTime(Fn&& fn) const {
     for (int i = 0; i < 2; ++i) {
@@ -509,7 +509,7 @@ TuneResult Tune(Problem const& p, Options const& opt, cublasLtHandle_t lt, cubla
   auto cands = HeuristicCandidates(p, lt, opt.candidates, ws_bytes);
   std::printf("heuristic candidates: %zu\n", cands.size());
 
-  // ModelSingleStep's pick without a cache entry: the heuristic's first result without workspace.  Kept as a
+  // ModelSingleStep's pick without a cache entry: the heuristic's first result without workspace. Kept as a
   // candidate, and the bar a cache entry has to beat.
   Candidate model_default;
   {

@@ -16,7 +16,7 @@ cmake --build build --parallel
 cd build/ && ctest
 ```
 
-Key CMake options: `CMAKE_BUILD_TYPE`, `CPU_ARCH` (default `icelake-server`; use `native` locally), `CMAKE_CUDA_ARCHITECTURES` (e.g. `90a-real`, `100a-real`, `120a-real`), `CMAKE_INSTALL_PREFIX`, `BUILD_TESTS`, `USE_NVTX`, `USE_GDRCOPY`, `USE_PCIE_OUTBOUND_ATOMICS`. Some timing tests fail in Debug.
+Key CMake options: `CMAKE_BUILD_TYPE`, `CPU_ARCH` (default `icelake-server` on x86, `native` elsewhere; use `native` locally), `CMAKE_CUDA_ARCHITECTURES` (e.g. `90a-real`, `100a-real`, `120a-real`), `CMAKE_INSTALL_PREFIX`, `BUILD_TESTS`, `USE_NVTX`, `USE_GDRCOPY`, `USE_PCIE_OUTBOUND_ATOMICS`. Some timing tests fail in Debug.
 
 Docker (needs NVIDIA Container Toolkit; `LOCAL_USER=1` for mounted-volume permissions):
 
@@ -59,7 +59,7 @@ Keep the summary lowercase and do not end it with a period.
 
 Layered flow: **Benchmark** → **ModelInstance** (DataIterator + InferenceResult) → **ModelInterface** implementations.
 
-Notable models: `ModelSingleStep` (cuBLAS), `ModelSingleStepGemv` / `ModelAsSingleStepGemv` (persistent kernels in `ss_gemv_impl/`), `PingPongModelPersistent` (baseline). Persistent kernels stay alive after init (S: one block; M: TBC; L: full device); CPU–GPU sync via atomics/spin.
+Notable models: `ModelSingleStep` (cuBLAS), `ModelAsSingleStepGemv` (kernels launched once and kept spinning) / `ModelSingleStepGemv` (kernels launched per inference), both with the kernels in `ss_gemv_impl/`, `PingPongModelPersistent` (baseline). FP16 by default uses the register-resident kernels of `ss_gemv_impl/fp16_reg/`: S on 1 CTA and M on 8 CTAs in one cluster stay resident; L on 92 CTAs is launched per inference (L is never resident). The block, cluster and device-wide kernels of `ss_gemv_impl/` (S: one block; M: TBC; L: device-wide, FP16 only) run FP32 S and M, builds without `USE_FP16_REG_KERNELS`, and configurations the register kernels do not take (too many instances, or CTAs that do not fit). CPU–GPU sync via atomics/spin.
 
 CLI `--algo`: `SingleStep`, `SingleStepStreaming`, `SingleStepGemv`, or PingPong via `--ping-pong`. Config lives in `ModelConfig.cuh` (`data_type`, `algorithm`, `pre_compute`, `use_cublas_lt`, `as_supported`, `use_gdrcopy`).
 

@@ -69,13 +69,12 @@ Sizes are run-time (any number of inputs and units, up to 8 layers and 128 windo
 
 - **The switch signal protocol** (`DISABLE_ATOMIC_EXCHANGE=1`). The inference kernel takes the host's go as a change of
   the device signal word, with one compare per poll and several CTAs reading it (the per-CTA go of `lstm_m`), so the
-  host alternates between two go values and nobody resets the word. That is the PCIe default and costs nothing there.
-  **On a coherent system (Grace Hopper) the switch protocol is not wanted:** its default is the device's atomic
-  exchange (the default `AUTO` leaves the resident precompute out there), and a build with
-  `-DUSE_SINGLE_STEP_RESIDENT=ON` has the switch protocol throughout, which costs the cuBLAS precompute path there
-  too, with or without `--precompute-resident` (GH200: `lstm_m` +0.3 to +0.4 us mean and P99, `lstm_s` /
-  `lstm_l` within run-to-run spread). Accepted for now (PCIe is the target); a resident path for the
-  atomic exchange is on the list below.
+  host alternates between two go values and nobody resets the word. That is the default on every platform and costs
+  nothing over PCIe. On a coherent system (Grace Hopper) the device's atomic exchange
+  (`-DDISABLE_ATOMIC_EXCHANGE=0`) is faster for the cuBLAS precompute path (GH200: `lstm_m` 0.3 to 0.4 us mean and
+  P99, `lstm_s` / `lstm_l` within run-to-run spread), but a build with the resident precompute keeps the switch
+  protocol throughout, with or without `--precompute-resident`. Accepted for now (PCIe is the target); a resident
+  path for the atomic exchange is on the list below.
 - **SMs for every instance's kernel at once.** Each instance's kernel has `ceil(units / 8) x step_splits` CTAs, one
   per SM, and all instances share the SMs that the inference kernels' green contexts leave; `nvLstmInf` refuses a
   configuration whose kernels need as many or more (they could not all be resident, and they would wait on each other;
@@ -84,7 +83,7 @@ Sizes are run-time (any number of inputs and units, up to 8 layers and 128 windo
 ### Not yet
 
 - **Coherent systems (Grace Hopper): the resident path with the atomic exchange** (`DISABLE_ATOMIC_EXCHANGE=0`), so that
-  `USE_SINGLE_STEP_RESIDENT` leaves the switch protocol off there: thread 0 of CTA 0 consumes the go with the exchange
-  and passes it on with the go word (no per-CTA go), and the build keeps the platform's default protocol.
+  a build with `USE_SINGLE_STEP_RESIDENT` can use the atomic exchange there: thread 0 of CTA 0 consumes the go with
+  the exchange and passes it on with the go word (no per-CTA go).
 - The input forwarded by the inference kernel instead of read by every CTA (over PCIe without GDRCopy).
 - Slots and ready word in pinned host memory, for a consumer on the host (CPU inference).

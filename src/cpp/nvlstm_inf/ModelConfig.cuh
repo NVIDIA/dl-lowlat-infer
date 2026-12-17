@@ -24,6 +24,9 @@ struct ModelConfig final {
   };
 
   std::optional<Algo> algorithm{};
+  // A model registered from outside the repository (ModelRegistry.h), created by its factory; `algorithm` is then the
+  // built-in algorithm it is configured like. Empty: the built-in `algorithm`.
+  std::string extension;
   ssgemv::Data_kind data_type = ssgemv::DATA_TYPE_FP16;  // FP16, FP32, or BF16
   bool pre_compute = false;  // enable pre-computation compliant with the "new" rules of the benchmark
 
@@ -34,6 +37,9 @@ struct ModelConfig final {
   bool as_supported = false;  // if spinning kernels are used
   int as_suggested_cluster_size = 16;
   bool use_gdrcopy = false;  // use gdrcopy for signaling in persistent kernels
+  /// Whether the GPU accesses host memory coherently (CudaEnv::HostCoherent); none: detected. main.cu sets it from
+  /// --host-coherent.
+  std::optional<bool> host_coherent;
   /// FP16 lstm_m runs with the FP16 register-resident kernel (USE_FP16_REG_KERNELS); main.cu decides, as it depends on
   /// the number of instances that fit.
   bool fp16_reg_m = false;

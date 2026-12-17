@@ -29,21 +29,15 @@
 // clang-format on
 #endif
 
-// on aarch64 we have to set it manually
-#if defined(__x86_64__) && not defined(__pcie__)
-#define __pcie__
-#endif
-
-// PCIE workaround
+// The signal protocol of the persistent kernels (docs/persistent_timing.md), the same as in util.h: the switch
+// protocol on every platform by default, which works over PCIe and over a coherent link alike;
+// -DDISABLE_ATOMIC_EXCHANGE=0 builds the device's atomic exchange instead (coherent systems only). The switch starts
+// at SIGNAL_SWITCH_INIT_VALUE (0 or 1).
 #if not defined(DISABLE_ATOMIC_EXCHANGE)
-
-#if defined(__pcie__)
 #define DISABLE_ATOMIC_EXCHANGE 1
-// we choose between 0 and 1 for the initial value of the signal switch
-#define SIGNAL_SWITCH_INIT_VALUE 1
-#else
-#define DISABLE_ATOMIC_EXCHANGE 0
 #endif
+#if DISABLE_ATOMIC_EXCHANGE == 1 && not defined(SIGNAL_SWITCH_INIT_VALUE)
+#define SIGNAL_SWITCH_INIT_VALUE 1
 #endif
 
 namespace nvidia::quant::lowlat_infer::ssgemv {

@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cublasLt.h>
 #include <cublas_v2.h>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -99,7 +100,8 @@ class CudaEnv {
       bool use_gdrcopy = false,
       std::shared_ptr<GreenContext> inference_context = nullptr,
       std::shared_ptr<GreenContext> precompute_context = nullptr,
-      int cpu_core_id = -1)
+      int cpu_core_id = -1,
+      std::optional<bool> host_coherent = std::nullopt)
       : device_count_{cex::DeviceCount()},
         use_gdrcopy_(use_gdrcopy),
         lenient_{lenient},
@@ -122,6 +124,15 @@ class CudaEnv {
     } else if (inference_context) {
       inference_context->SetCurrent();
     };
+
+    // on the device of the context made current above
+    if (device_count_ > 0) {
+      bool const detected = HostMemoryCoherent();
+      if (host_coherent.value_or(detected) && !detected) {
+        throw std::invalid_argument("--host-coherent: this GPU does not access host memory coherently");
+      }
+      host_coherent_ = host_coherent.value_or(detected);
+    }
 
     Init(create_stream);
   }
@@ -173,7 +184,8 @@ class CudaEnv {
         cuda_stream_{std::move(env.cuda_stream_)},
         cuda_high_prio_stream_(std::move(env.cuda_high_prio_stream_)),
         green_contexts_(std::move(env.green_contexts_)),
-        cpu_core_id_{env.cpu_core_id_} {
+        cpu_core_id_{env.cpu_core_id_},
+        host_coherent_{env.host_coherent_} {
     env.cublas_handle_ = nullptr;
     env.cublaslt_handle_ = nullptr;
     env.cuda_stream_ = nullptr;
@@ -194,6 +206,7 @@ class CudaEnv {
     env.cuda_high_prio_stream_ = nullptr;
     cpu_core_id_ = env.cpu_core_id_;
     use_gdrcopy_ = env.use_gdrcopy_;
+    host_coherent_ = env.host_coherent_;
     return *this;
   };
 
@@ -211,6 +224,15 @@ class CudaEnv {
     return false;
 #endif
   }
+
+  /// Whether the GPU accesses host memory coherently (e.g. Grace Hopper's C2C link), not over PCIe: then the device
+  /// reads and writes malloc'd host memory (cex::MallocShared) and reads each step's input over the link. Detected
+  /// (HostMemoryCoherent), or as given (--host-coherent; false forces the PCIe paths anywhere).
+  [[nodiscard]] bool HostCoherent() const { return host_coherent_; }
+
+  /// The current device accesses pageable host memory through the host's page tables (coherent, e.g. over C2C). Not
+  /// cudaDevAttrPageableMemoryAccess, which PCIe GPUs on Linux report through HMM too.
+  static bool HostMemoryCoherent();
 
   void CreateStreams(unsigned int num_streams, int priority = 0);
 
@@ -329,6 +351,7 @@ class CudaEnv {
 
   int cpu_core_id_{-1};
   bool use_gdrcopy_{false};
+  bool host_coherent_{false};
 
   GreenContextsVector green_contexts_;
 };

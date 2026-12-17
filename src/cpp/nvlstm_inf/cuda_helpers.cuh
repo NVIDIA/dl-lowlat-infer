@@ -8,6 +8,7 @@
 #ifndef NLSTMINF_SRC_CPP_NVLSTMINF_CUDA_HELPERS_CUH_
 #define NLSTMINF_SRC_CPP_NVLSTMINF_CUDA_HELPERS_CUH_
 
+#include <cstdlib>
 #include <cublas_v2.h>
 #include <cuda.h>
 #include <cuda/atomic>
@@ -15,6 +16,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime_api.h>
 #include <memory>
+#include <new>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -35,19 +37,31 @@ class CudaHostDeleter {
   }
 };
 
+/// Frees what MallocShared allocated, the way it was allocated.
 template <typename T>
-class PagedDeleter {
+class SharedHostDeleter {
  public:
-  constexpr void operator()(T *ptr) const {
-    if (ptr != nullptr) std::free(ptr);
+  SharedHostDeleter() = default;
+  explicit SharedHostDeleter(bool pinned) : pinned_{pinned} {}
+  void operator()(T *ptr) const {
+    if (ptr == nullptr) return;
+    if (pinned_) {
+      CudaCheck(cudaFreeHost(ptr));
+    } else {
+      std::free(ptr);
+    }
   }
+
+ private:
+  bool pinned_{true};
 };
 
 template <typename T>
 using PinnedPtr = std::unique_ptr<T[], CudaHostDeleter<T>>;
 
+/// Host memory that the device reads or writes (MallocShared).
 template <typename T>
-using PagedPtr = std::unique_ptr<T[], PagedDeleter<T>>;
+using SharedHostPtr = std::unique_ptr<T[], SharedHostDeleter<T>>;
 
 template <typename T>
 PinnedPtr<T> MallocHost(std::size_t size, unsigned int flags = cudaHostAllocMapped) {
@@ -56,11 +70,17 @@ PinnedPtr<T> MallocHost(std::size_t size, unsigned int flags = cudaHostAllocMapp
   return PinnedPtr<T>{ptr};
 }
 
+/// Host memory that the device reads or writes: from malloc where the device accesses host memory coherently
+/// (host_coherent, CudaEnv::HostCoherent; e.g. Grace Hopper's C2C link), otherwise pinned and mapped (MallocHost), as
+/// a device on PCIe needs it.
 template <typename T>
-PagedPtr<T> MallocPaged(std::size_t size, unsigned int flags = 0) {
-  T *ptr;
-  ptr = (T *)std::malloc(size * sizeof(T));
-  return PagedPtr<T>{ptr};
+SharedHostPtr<T> MallocShared(std::size_t size, bool host_coherent) {
+  if (!host_coherent) {
+    return SharedHostPtr<T>{MallocHost<T>(size).release(), SharedHostDeleter<T>{true}};
+  }
+  auto *ptr = static_cast<T *>(std::malloc(size * sizeof(T)));
+  if (ptr == nullptr) throw std::bad_alloc{};
+  return SharedHostPtr<T>{ptr, SharedHostDeleter<T>{false}};
 }
 
 template <typename T>
@@ -322,22 +342,12 @@ class PinnedAllocator {
 
   T *allocate(size_type n) {
     T *tmp;
-#if 0
-// AARCH64_GH == 1
-    tmp = (T*) std::malloc(n * sizeof(T));
-#else
     CudaCheck(cudaHostAlloc(&tmp, n * sizeof(T), cudaHostAllocDefault));
-#endif
     return tmp;
   }
 
   void deallocate(T *p, size_type n) {
-#if 0
-//AARCH64_GH == 1
-    if (p) std::free(p);
-#else
     if (p) CudaCheck(cudaFreeHost(p));
-#endif
   }
 };
 

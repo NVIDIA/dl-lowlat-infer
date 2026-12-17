@@ -76,6 +76,7 @@ RUN mkdir -p build ${APP_DIR}/../gdrcopy \
         -DCMAKE_INSTALL_PREFIX=${APP_DIR} \
         -DBUILD_TESTS=${BUILD_TESTS} \
         -DUSE_GDRCOPY=${USE_GDRCOPY} \
+        -DINSTALL_PYTHON_TOOLS=ON \
         .. \
  && make -j$(nproc) install \
  && chmod -R a+w .

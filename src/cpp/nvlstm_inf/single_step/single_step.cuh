@@ -43,7 +43,7 @@ struct Layer0_eltwise_params {
 };
 
 // Layer 0 with the replicated input (every step has the same input vector): gates = W_x * x + gemm_h[step] + bias,
-// then the LSTM eltwise for every step.  W_x * x is one GEMV shared by all steps.  A block owns UNITS_PER_BLOCK units,
+// then the LSTM eltwise for every step. W_x * x is one GEMV shared by all steps. A block owns UNITS_PER_BLOCK units,
 // i.e. their 4 * UNITS_PER_BLOCK gate rows; each warp computes ROWS_PER_WARP of those rows with 16-byte loads (USE_VEC)
 // and FP32 accumulation, reduced with warp shuffles, and then all threads run the eltwise over the (step, unit) pairs.
 // X_DOT (USE_FP16_REG_L_GRAPH): W_x * x is computed already (x_dot, per unit its 4 gates, by the FP16 register lstm_l

@@ -193,11 +193,7 @@ class ModelSingleStepGemv : public ModelPersistentBase<TData> {
   std::uint32_t const num_layers_, num_steps_, num_units_, num_features_;
 
   // Aggregation result is written here
-#if AARCH64_GH == 1
-  cex::PagedPtr<float> pinned_ref_out_;
-#else
-  cex::PinnedPtr<float> pinned_ref_out_;
-#endif
+  cex::SharedHostPtr<float> pinned_ref_out_;
 
   std::unique_ptr<ModelSingleStep<TData>> model_singe_step_;
 

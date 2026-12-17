@@ -13,6 +13,7 @@ add_library(
     InferenceResult.cpp
     ModelDef.cpp
     ModelInstance.cu
+    ModelRegistry.cpp
     ModelSingleStepBase.cu
     ModelSingleStep.cu
     ModelSingleStepGemv.cu
@@ -48,10 +49,38 @@ endif()
 add_executable(nvLstmInf main.cu)
 target_link_libraries(nvLstmInf nvlstminf_src)
 
+# Models and input samplers from outside this repository (ModelRegistry.h): their sources are compiled into nvLstmInf
+# itself, not into a library, so that their static registration is linked in.
+set(NVLSTMINF_EXTENSION_SOURCES
+    ""
+    CACHE STRING "Extra sources compiled into nvLstmInf that register models or samplers (ModelRegistry.h); a list")
+if(NVLSTMINF_EXTENSION_SOURCES)
+    # A relative path is relative to the project root (not to this directory); generator expressions as they are.
+    set(extension_sources "")
+    foreach(source IN LISTS NVLSTMINF_EXTENSION_SOURCES)
+        if(NOT source MATCHES "^\\$<" AND NOT IS_ABSOLUTE "${source}")
+            set(source "${PROJECT_SOURCE_DIR}/${source}")
+        endif()
+        list(APPEND extension_sources "${source}")
+    endforeach()
+    target_sources(nvLstmInf PRIVATE ${extension_sources})
+    # the repository's headers as nvlstm_inf/..., and the CUDA headers they include, for C++ sources as well
+    target_include_directories(nvLstmInf PRIVATE ${PROJECT_SOURCE_DIR}/src/cpp "${CUDAToolkit_INCLUDE_DIRS}"
+                                                 "${CUDAToolkit_INCLUDE_DIRS}/cccl")
+    message(STATUS "nvLstmInf extension sources: ${NVLSTMINF_EXTENSION_SOURCES}")
+endif()
+
 if(USE_GDRCOPY)
-    # Set RPATH for the optional GDRCopy shared library.
+    # Search paths for the optional GDRCopy shared library. Installed: next to the binary, then GDRCOPY_INSTALL_DIR
+    # (relative to the binary, so the installed tree can move). As RUNPATH, so LD_LIBRARY_PATH comes first.
+    if(IS_ABSOLUTE "${GDRCOPY_INSTALL_DIR}")
+        set(nvlstminf_gdrcopy_rpath "${GDRCOPY_INSTALL_LIB_PATH}")
+    else()
+        set(nvlstminf_gdrcopy_rpath "$ORIGIN/${GDRCOPY_INSTALL_DIR}/lib")
+    endif()
     set_target_properties(nvLstmInf PROPERTIES BUILD_RPATH "${CMAKE_BINARY_DIR}/_deps/gdrcopy-build/lib"
-                                               INSTALL_RPATH "${CMAKE_INSTALL_PREFIX}/../gdrcopy/lib")
+                                               INSTALL_RPATH "$ORIGIN;${nvlstminf_gdrcopy_rpath}")
+    target_link_options(nvLstmInf PRIVATE "LINKER:--enable-new-dtags")
 endif()
 
 # Tuner for the cublasLt algorithm of the SingleStep precompute GEMM.  It writes a cache file of tuned algorithms
@@ -68,4 +97,6 @@ find_path(
 target_include_directories(nvLstmSingleStepGemmTune PRIVATE "${CUDAToolkit_INCLUDE_DIRS}" "${CCCL_INCLUDE_DIR}"
                                                             "${PROJECT_SOURCE_DIR}/src/cpp")
 
-install(TARGETS nvLstmInf nvLstmSingleStepGemmTune RUNTIME DESTINATION .)
+install(TARGETS nvLstmInf RUNTIME DESTINATION .)
+# OPTIONAL: a build of nvLstmInf alone (--target nvLstmInf) installs without the tuner.
+install(TARGETS nvLstmSingleStepGemmTune RUNTIME DESTINATION . OPTIONAL)

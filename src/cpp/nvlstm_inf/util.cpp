@@ -16,7 +16,7 @@
 
 using namespace nvidia::quant::lowlat_infer::util;
 
-#if AARCH64_GH == 1
+#if HOST_ARM64 == 1
 #include <arm_neon.h>
 
 // Store 64-bit integer a into memory using a non-temporal hint to minimize
@@ -30,13 +30,9 @@ void _mm_stream_si64(long long *p, long long a) { vst1_s64((int64_t *)p, vdup_n_
 // that precedes, in program order, is globally visible before any store
 // instruction which follows the fence in program order.
 // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_sfence
-void _mm_sfence(void) {
-  do {
-    __asm__ __volatile__("" ::: "memory");
-    (void)0;
-  } while (0);
-  std::atomic_thread_fence(std::memory_order_seq_cst);
-}
+// On Arm: dmb st, all earlier stores before all later ones for every observer, devices on PCIe included (dmb ish, a
+// seq_cst fence, covers only the CPUs).
+void _mm_sfence(void) { __asm__ __volatile__("dmb st" ::: "memory"); }
 #endif
 
 namespace {
@@ -98,6 +94,10 @@ void SaveData(const char *filename, ShapeVector const &shape, Vector32 const &da
 }
 
 void SaveData(const char *filename, ShapeVector const &shape, std::vector<double> const &data) {
+  SaveChecked(filename, shape, data);
+}
+
+void SaveData(const char *filename, ShapeVector const &shape, std::vector<std::int32_t> const &data) {
   SaveChecked(filename, shape, data);
 }
 

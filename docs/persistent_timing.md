@@ -2,7 +2,30 @@
 
 ## Algorithm Outline
 
-We adopt a persistent kernels approach, launching the final timestep kernel only once during preprocessing. "Persistent" means that a kernel remains alive for the lifetime of the application. This improves performance since weights are loaded into shared memory and registers just once at kernel launch. Depending on the problem size, we use a single CUDA block for lstm_s, a thread block cluster (TBC) of 5 or 10 blocks for lstm_m depending on SM arch, and allocate nearly the entire device for lstm_l. All three implementations share the same memory layout and timing conventions. Each kernel outputs a single float that also serves as a signal to the CPU indicating computation has completed.
+Each inference computes the last time step of the window: the LSTM layers for the newest input, from the states that the
+precompute has prepared (for lstm_s and lstm_m see Resident Precompute, for lstm_l Launch-Per-Iteration Mode, below). A
+persistent kernel computes that step: its weights are already in shared memory and registers when the step starts, so
+the timed step only waits for the host's signal, computes, and writes the output. The output is a single float, and
+writing it also tells the CPU that the step is done.
+
+How long the kernel stays alive depends on the model:
+
+- **lstm_s and lstm_m**: launched once at startup and kept spinning for the whole run (Always-Spinning Mode below), up
+  to 32 instances of lstm_s and 16 of lstm_m (8 on compute capability 9.x to 11.x). With more instances, they are
+  launched per inference.
+- **lstm_l**: launched per inference, its weights loaded before the timed step starts (Launch-Per-Iteration Mode
+  below).
+
+Which kernel runs:
+
+- **FP16 register-resident kernels** (`ss_gemv_impl/fp16_reg/`), the default for FP16: one CTA for lstm_s, 8 CTAs in
+  one thread block cluster for lstm_m, 92 CTAs for lstm_l (FP16 Register-Resident Kernels below).
+- **Block, cluster and device-wide kernels** (`ss_gemv_impl/`), for FP32, builds with `-DUSE_FP16_REG_KERNELS=OFF`, and
+  where the FP16 register-resident kernels do not apply: one CTA for lstm_s (`gemv_lstm_bp_impl.cu`), a thread block
+  cluster of 5 or 10 CTAs for lstm_m depending on the SM architecture (`gemv_lstm_tbc_impl.cu`), and nearly the entire
+  device for lstm_l (`gemv_lstm_dev_impl.cu`, FP16 only).
+
+All of them share the same memory layout and timing conventions.
 
 ## Two Timing Modes
 
@@ -20,8 +43,7 @@ When `as_supported=false`:
 - Persistent kernel is launched at each iteration
 - Timing starts AFTER weights are loaded into shared memory/registers
 - Kernel still does multiple layers in a single computation without additional weights loading/unloading.
-- Required because lstm_l needs to unload the model to perform precompute
-- Future releases will implement precompute more efficiently to enable always-spinning mode
+- Required because lstm_l needs to unload the model to perform precompute; lstm_l is never resident
 - In a build with `USE_FP16_REG_L_GRAPH` (on by default on x86), FP16 `lstm_l` by default captures the kernel at the
   root of its step's precompute graph (`--lstm-l-in-graph=0`: off), so that a step is one graph launch, and
   `--steps-per-graph=N` puts N steps in one graph (by default 8)
@@ -29,13 +51,15 @@ When `as_supported=false`:
   kernel and the precompute (and so the throughput) are not.
 
 ### FP16 Register-Resident Kernels
-By default (CMake `USE_FP16_REG_KERNELS`; `-DUSE_FP16_REG_KERNELS=OFF` keeps the kernels above), FP16 runs use the
-kernels of `ss_gemv_impl/fp16_reg/` (README.md there) instead: lstm_s on one CTA in always-spinning mode (launched per
-iteration, it keeps the older single-block kernel above, `gemv_lstm_bp_impl.cu`), lstm_m on 8 CTAs in one cluster in
-always-spinning mode, lstm_l on several CTAs launched per iteration, every weight on chip and FP16 math. They follow
-the same timing conventions and host signals as the kernels above. lstm_m and lstm_l use them only if all of their CTAs
-fit the device at once; otherwise they run the older cluster and device-wide kernels above (`gemv_lstm_tbc_impl.cu`,
-`gemv_lstm_dev_impl.cu`). FP32 and BF16 runs keep the kernels above.
+By default (CMake `USE_FP16_REG_KERNELS`; `-DUSE_FP16_REG_KERNELS=OFF` keeps the block, cluster and device-wide
+kernels), FP16 runs use the kernels of `ss_gemv_impl/fp16_reg/` (README.md there) instead: lstm_s on one CTA in
+always-spinning mode (launched per iteration, it keeps the block kernel, `gemv_lstm_bp_impl.cu`), lstm_m on 8 CTAs in
+one cluster in always-spinning mode, lstm_l on several CTAs launched per iteration, every weight on chip and FP16 math.
+They follow the same timing conventions and host signals as the block, cluster and device-wide kernels. lstm_m and
+lstm_l use them only if all of their CTAs fit the device at once; otherwise they run the cluster and device-wide kernels
+(`gemv_lstm_tbc_impl.cu`, `gemv_lstm_dev_impl.cu`). lstm_m launched per iteration (more than 16 of lstm_m, 8 on compute
+capability 9.x to 11.x) also keeps the cluster kernel. FP32 runs keep the block and cluster kernels (lstm_s and lstm_m;
+the device-wide lstm_l kernel is FP16 only).
 
 ### Resident Precompute
 In always-spinning mode the next step's states come from the precompute (`ModelSingleStep`, a cuBLAS graph per step) and
@@ -52,8 +76,9 @@ host waits for it before the next step.
 
 The persistent timing mechanism uses CPU/GPU atomic synchronization primitives to achieve ultra-low latency:
 
-1. **Initialization** (in `PreProcess` method from ModelAsSingleStepGemv.cu):
-   - Persistent kernel is launched (once for always-spinning, per-iteration otherwise)
+1. **Initialization** (in the `PreProcess` method of ModelAsSingleStepGemv.cu, launched once, or of
+   ModelSingleStepGemv.cu, launched per step or inside the precompute graph):
+   - Kernel is launched (once for always-spinning, per-iteration otherwise)
    - GPU signals CPU it's ready (after weights loaded)
    - CPU spins waiting for ready signal
 
@@ -69,32 +94,32 @@ The persistent timing mechanism uses CPU/GPU atomic synchronization primitives t
 
 **Important note**: We start timing before signaling the GPU and stop after obtaining output, measuring true end-to-end latency including synchronization overhead.
 
-## Synchronization Mechanism: Grace Hopper vs PCIe
+## Synchronization Mechanism: Switch Protocol vs Atomic Exchange
 
-The synchronization has two variants depending on system architecture.
+The synchronization has two variants. The build selects one with `DISABLE_ATOMIC_EXCHANGE` (kernel_params.h and
+util.h); the system it runs on does not.
 
-### Grace Hopper Systems
+### Switch Protocol (`DISABLE_ATOMIC_EXCHANGE=1`, the default)
 
-On Grace Hopper systems with unified memory:
-- CPU uses `compare_exchange_strong` to atomically read and reset signals
-- GPU uses atomic exchange operations
-- Functions: `gpu_cpu_sync_part_1()` and `poll_atomic()` in gemv_lstm_utils.cuh
-
-### PCIe Systems
-
-On PCIe systems, `compare_exchange_strong` is NOT guaranteed to work reliably. Instead:
+The default on every platform: it works over PCIe and over a coherent link (such as Grace Hopper's C2C) alike.
 - A `device_spin_switch` variable alternates between 0 and 1
 - Signal value alternates each iteration to prevent race conditions
 - Both CPU and GPU toggle the switch after each barrier
 - Functions: `gpu_cpu_sync_part_1_no_aex()` and `poll_load()` in gemv_lstm_utils.cuh
 
-By default the system architecture is detected at compile time (see kernel_params.h and util.h):
-- PCIe systems (x86_64): `DISABLE_ATOMIC_EXCHANGE=1`
-- Grace Hopper (aarch64): `DISABLE_ATOMIC_EXCHANGE=0`
+### Atomic Exchange (`DISABLE_ATOMIC_EXCHANGE=0`)
 
-A build with `USE_SINGLE_STEP_RESIDENT` or `USE_FP16_REG_L_GRAPH` sets `DISABLE_ATOMIC_EXCHANGE=1` on every platform
-(top-level CMakeLists.txt): both need the switch protocol. They are on by default (`AUTO`) only on x86, so this
-changes the protocol on Grace Hopper only when they are turned on with `=ON` (see `single_step/README.md`).
+Needs a coherent link: over PCIe, `compare_exchange_strong` on host memory is not guaranteed to work. Such a build
+starts its persistent models only where the GPU accesses host memory coherently as the run sees it
+(`CudaEnv::HostCoherent()`: detected, and not `--host-coherent=0`; README, "Coherent and PCIe-attached GPUs"), and
+stops with an error otherwise. Built with `-DDISABLE_ATOMIC_EXCHANGE=0` in `CMAKE_CXX_FLAGS` and `CMAKE_CUDA_FLAGS`:
+- CPU uses `compare_exchange_strong` to atomically read and reset signals
+- GPU uses atomic exchange operations
+- Functions: `gpu_cpu_sync_part_1()` and `poll_atomic()` in gemv_lstm_utils.cuh
+
+On a coherent system that saves some latency (GH200: `lstm_m` 0.3 to 0.4 us with the cuBLAS precompute, see
+`single_step/README.md`), but `USE_SINGLE_STEP_RESIDENT` and `USE_FP16_REG_L_GRAPH` need the switch protocol: a build
+with either of them and `-DDISABLE_ATOMIC_EXCHANGE=0` fails to compile (a `static_assert`).
 
 ## Device Side Signaling
 
@@ -105,15 +130,17 @@ On the GPU side, three synchronization primitives handle CPU-GPU coordination (a
 
 ### 2. GPU Waits for CPU Start Signal
 The kernel spins waiting for CPU to signal that input is ready:
-- Grace Hopper: `gpu_cpu_sync_part_1()` uses `poll_atomic()` with compare-exchange
-- PCIe: `gpu_cpu_sync_part_1_no_aex()` uses `poll_load()` with alternating signal values and toggles `device_spin_switch`
+- Switch protocol (default): `gpu_cpu_sync_part_1_no_aex()` uses `poll_load()` with alternating signal values and
+  toggles `device_spin_switch`
+- Atomic exchange: `gpu_cpu_sync_part_1()` uses `poll_atomic()` with compare-exchange
 
-See gemv_lstm_bp_impl.cu, gemv_lstm_tbc_impl.cu, and gemv_lstm_dev_impl.cu for usage.
+See gemv_lstm_bp_impl.cu, gemv_lstm_tbc_impl.cu, gemv_lstm_dev_impl.cu and fp16_reg/gemv_lstm_fp16_reg_impl.cu for
+usage.
 
 ### 3. GPU Signals Completion
 `gpu_cpu_sync_part_2()` writes the output value which also serves as completion signal. Thread rank 0 atomically writes the regressed float value to host memory.
 
-All model sizes (lstm_s, lstm_m, lstm_l) use these same primitives with different cooperative group types (block, cluster, or grid).
+All model sizes (lstm_s, lstm_m, lstm_l) use these same primitives with different cooperative group types (block, cluster, or grid). In the FP16 register-resident kernels on several CTAs, CTA 0 sends the output, and by default it alone waits for the host's signal and passes it on to the other CTAs (a go word in global memory, or through shared memory in the cluster), with the input. With `--gdrcopy` on a staged run where the GPU does not access host memory coherently (PCIe; `-DGDRCOPY_DEVICE_INPUT=0|1` overrides), every CTA reads the input from device memory itself, and the resident kernels' CTAs each wait for the device signal word themselves, with the default switch protocol (`DISABLE_ATOMIC_EXCHANGE=1`; `fp16_reg/gemv_lstm_fp16_reg_impl.cu`).
 
 ## Host Side Signaling
 
@@ -125,16 +152,17 @@ In `PreProcess()` method (ModelAsSingleStepGemv.cu), CPU spins until GPU signals
 ### 2. CPU Signals GPU to Start
 In `LstmForward()` method (ModelPersistentBase.cuh), CPU signals GPU to proceed using `SignalReleaseDevice()`. This does NOT launch kernels in always-spinning mode.
 
-On PCIe systems, the signal value is multiplied by the switch value (0 or 1), and the switch is toggled after each call to ensure alternating signal values.
+With the switch protocol (the default), the signal value is multiplied by the switch value (0 or 1), and the switch is toggled after each call to ensure alternating signal values.
 
 ### 3. CPU Waits for Output
 In `Output()` method (ModelPersistentBase.cuh), CPU spins using `poll_load()` until GPU writes the result value. The CPU copies the output value from pinned memory.
 
 After output is fetched, timing is stopped in ModelInstance.cu.
 
-## PCIe Switch Management
+## Switch Management
 
-For PCIe systems only, the `device_spin_switch` variable alternates between 0 and 1:
+With the switch protocol (`DISABLE_ATOMIC_EXCHANGE=1`, the default, over PCIe and coherent links alike), the
+`device_spin_switch` variable alternates between 0 and 1:
 
 **Initialization and Management** (ModelPersistentBase.cuh):
 - Switch starts at 1 (`SIGNAL_SWITCH_INIT_VALUE`)

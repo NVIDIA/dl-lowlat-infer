@@ -18,7 +18,7 @@
 #include "ss_gemv_impl/kernel_params.h"
 #include "util.h"
 
-#if AARCH64_GH == 0
+#if HOST_ARM64 == 0
 #include <emmintrin.h>
 #include <immintrin.h>
 #endif
@@ -29,13 +29,10 @@
 #include "gdrcopy_stub.h"
 #endif
 
-// 1: with --gdrcopy, the models that call UseDeviceInput() (the SingleStepGemv models, ping-pong) get each step's
-// input in a device buffer written through GDRCopy. Default on PCIe builds; off with AARCH64_GH, where the kernel reads
-// the pinned input over the coherent C2C link and the buffer cost latency (GH200: lstm_s / lstm_m mean +0.32 / +0.48
-// us). Set it with -DGDRCOPY_DEVICE_INPUT=0|1 to try it on other systems.
-#ifndef GDRCOPY_DEVICE_INPUT
-#define GDRCOPY_DEVICE_INPUT (AARCH64_GH == 0)
-#endif
+// With --gdrcopy, the models that call UseDeviceInput() (the SingleStepGemv models, ping-pong) get each step's input in
+// a device buffer written through GDRCopy where the GPU does not access host memory coherently (PCIe), and read the
+// pinned input over the link where it does (CudaEnv::HostCoherent), where the extra copy into a device buffer only adds
+// latency. -DGDRCOPY_DEVICE_INPUT=0|1 overrides this for every system.
 
 /*
  We use sliding window last time step implementation for the ping pong model
@@ -70,18 +67,19 @@ class ModelPersistentBase : public ModelInterface {
       sig_device_gdr_buffer_ptr_ = std::make_unique<gdrcopy_utils::GdrcopyBuffer<uint>>(1);
     }
 
-#if AARCH64_GH == 1 && GH_PAGED_INPUT == 1
-    pinned_x_ = cex::MallocPaged<TData>(num_features_);
-#else
+#if DISABLE_ATOMIC_EXCHANGE == 0
+    // The atomic exchange on the signal word needs a coherent link (util.h).
+    if (!Env().HostCoherent()) {
+      throw std::invalid_argument(
+          "this build's signal protocol is the atomic exchange (DISABLE_ATOMIC_EXCHANGE=0), which needs a GPU that "
+          "accesses host memory coherently; this GPU does not (or --host-coherent=0): build with the default switch "
+          "protocol");
+    }
+#endif
+
     pinned_x_ = cex::MallocHost<TData>(num_features_);
-#endif
-#if AARCH64_GH == 1
-    pinned_out_ = cex::MallocPaged<float>(1);
-    sig_device_ = cex::MallocPaged<int>(1);
-#else
-    pinned_out_ = cex::MallocHost<float>(1);
-    sig_device_ = cex::MallocHost<int>(1);
-#endif
+    pinned_out_ = cex::MallocShared<float>(1, Env().HostCoherent());
+    sig_device_ = cex::MallocShared<int>(1, Env().HostCoherent());
     pinned_input_addr_ = cex::MallocHost<void *>(1);
 
     host_input_ptr_ = reinterpret_cast<float *>(pinned_x_.get());
@@ -352,13 +350,16 @@ class ModelPersistentBase : public ModelInterface {
   }
 
   // For a model whose kernel reads the step's input through KernelInputPtr() (call in its constructor): with --gdrcopy
-  // the input goes to a buffer in device memory before each step's signal instead of being read over PCIe.
-  // Only with GDRCOPY_DEVICE_INPUT (above).
+  // the input goes to a buffer in device memory before each step's signal instead of being read over PCIe. By default
+  // where the GPU does not access host memory coherently; -DGDRCOPY_DEVICE_INPUT=0|1 overrides (above).
   void UseDeviceInput() {
-#if GDRCOPY_DEVICE_INPUT
-    if (Env().UseGdrcopy() && !input_gdr_buffer_ptr_)
-      input_gdr_buffer_ptr_ = std::make_unique<gdrcopy_utils::GdrcopyBuffer<TData>>(num_features_);
+#if defined(GDRCOPY_DEVICE_INPUT)
+    bool const device_input = GDRCOPY_DEVICE_INPUT;
+#else
+    bool const device_input = !Env().HostCoherent();
 #endif
+    if (device_input && Env().UseGdrcopy() && !input_gdr_buffer_ptr_)
+      input_gdr_buffer_ptr_ = std::make_unique<gdrcopy_utils::GdrcopyBuffer<TData>>(num_features_);
   }
 
 #if DISABLE_ATOMIC_EXCHANGE == 1
@@ -401,11 +402,7 @@ class ModelPersistentBase : public ModelInterface {
 
   std::uint32_t const num_features_;
 
-#if AARCH64_GH == 1 && GH_PAGED_INPUT == 1
-  cex::PagedPtr<data_type> pinned_x_;
-#else
   cex::PinnedPtr<data_type> pinned_x_;
-#endif
   float *host_input_ptr_{nullptr};
 
   ModelInterface::Graph *graph_{nullptr};
@@ -430,13 +427,9 @@ class ModelPersistentBase : public ModelInterface {
   bool stage_{false};
 
   // Aggregation result is written here
-#if AARCH64_GH == 1
-  cex::PagedPtr<float> pinned_out_;
-  cex::PagedPtr<int> sig_device_;
-#else
-  cex::PinnedPtr<float> pinned_out_;
-  cex::PinnedPtr<int> sig_device_;
-#endif
+  // where the device writes the output and its signal (MallocShared)
+  cex::SharedHostPtr<float> pinned_out_;
+  cex::SharedHostPtr<int> sig_device_;
 
   gdrcopy_utils::GdrcopyBufferPtr<uint> sig_device_gdr_buffer_ptr_;
   // UseDeviceInput() with --gdrcopy: the step's input in device memory, written by LstmForward on staged runs

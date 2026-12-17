@@ -26,15 +26,27 @@ if(NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
     set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 endif()
 
-if(NOT DEFINED CPU_ARCH)
-    set(CPU_ARCH icelake-server)
-endif()
-
 message(STATUS "Cuda architectures: " ${CMAKE_CUDA_ARCHITECTURES})
 
 project(nvLstmInf LANGUAGES CXX CUDA)
 
+# -march=icelake-server is x86 only; elsewhere (e.g. aarch64) default to the build host's own CPU.
+if(NOT DEFINED CPU_ARCH)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+        set(CPU_ARCH icelake-server)
+    else()
+        set(CPU_ARCH native)
+    endif()
+endif()
+
 list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
+
+# A project that builds these sources as part of its own repository adds its build steps in cmake/project-local.cmake
+# (not part of this repository). It is included here, before the cache variables below (MODEL_PARAMS_HEADER,
+# NVLSTMINF_EXTENSION_SOURCES, TEST_RESOURCES_DIR, ...), so that it can preset them; steps that need the targets defer
+# themselves to the end of this file with cmake_language(DEFER CALL ...) (not add_subdirectory(), which CMake does not
+# allow there).
+include(${PROJECT_SOURCE_DIR}/cmake/project-local.cmake OPTIONAL)
 
 # Optional features with an AUTO / ON / OFF option (default AUTO): AUTO builds the feature on x86 when the build
 # supports it (unsupported: empty, else why not) and leaves it out otherwise, with a message; ON builds it on any
@@ -97,8 +109,9 @@ endif()
 auto_option(USE_FP16_REG_L_GRAPH "FP16 register lstm_l kernel in the precompute graph"
             "${fp16_reg_l_graph_unsupported}")
 
-# Both need the switch signal protocol, which x86 (PCIe) builds use already and which they set on Grace Hopper too (no
-# path for the atomic exchange yet).
+# Both need the switch signal protocol (no path for the atomic exchange yet). It is the default on every platform and
+# set here as well; -DDISABLE_ATOMIC_EXCHANGE=0 in the compiler flags comes later on the command line, wins, and fails
+# their static_asserts.
 if(USE_SINGLE_STEP_RESIDENT OR USE_FP16_REG_L_GRAPH)
     add_compile_definitions(DISABLE_ATOMIC_EXCHANGE=1 SIGNAL_SWITCH_INIT_VALUE=1)
 endif()
@@ -173,7 +186,13 @@ if(MODEL_PARAMS_HEADER)
 endif()
 
 add_subdirectory(src/cpp/nvlstm_inf)
-add_subdirectory(src/python)
+
+# The Python tools of src/python (model and data generators, model conversion, output check) run from the source tree;
+# installing them next to nvLstmInf is opt-in.
+option(INSTALL_PYTHON_TOOLS "Install the Python tools of src/python next to nvLstmInf" OFF)
+if(INSTALL_PYTHON_TOOLS)
+    add_subdirectory(src/python)
+endif()
 
 # Testing
 if(BUILD_TESTS)

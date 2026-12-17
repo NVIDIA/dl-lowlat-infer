@@ -87,12 +87,30 @@ struct GdrcopyCheck {
   std::string description;  // the backend, or why GDRCopy does not work
 };
 
-// GDRCopy: automatic on x86 where it applies (not_applicable empty) and works here (check: opens GDRCopy and maps a
-// device page; called only when GDRCopy may be used). Required (`=1`), it runs wherever it works.
+// Whether the GPU accesses host memory coherently (CudaEnv::HostCoherent): as detected, or `--host-coherent=0`, the
+// PCIe paths on any system; `=1` only where it is detected.
+inline Setting ResolveHostCoherent(Choice choice, bool detected) {
+  switch (choice) {
+    case Choice::kOff:
+      return {false, "--host-coherent=0"};
+    case Choice::kOn:
+      if (!detected) {
+        throw std::invalid_argument("--host-coherent: this GPU does not access host memory coherently");
+      }
+      return {true, "--host-coherent"};
+    case Choice::kAuto:
+    default:
+      return {detected, "detected"};
+  }
+}
+
+// GDRCopy: automatic where the GPU does not access host memory coherently (pcie: PCIe, as on x86) and it applies
+// (not_applicable empty) and works here (check: opens GDRCopy and maps a device page; called only when GDRCopy may be
+// used). Required (`=1`), it runs wherever it works.
 inline Setting ResolveGdrcopy(
     Choice choice,
     bool built,
-    bool x86,
+    bool pcie,
     std::string const &not_applicable,
     std::function<GdrcopyCheck()> const &check) {
   if (choice == Choice::kOff) {
@@ -104,8 +122,8 @@ inline Setting ResolveGdrcopy(
     }
     return {false, "not built"};
   }
-  if (choice == Choice::kAuto && !x86) {
-    return {false, "off: on by default on x86 only"};
+  if (choice == Choice::kAuto && !pcie) {
+    return {false, "off: on by default over PCIe only"};
   }
   if (choice == Choice::kAuto && !not_applicable.empty()) {
     return {false, "off: " + not_applicable};
@@ -120,8 +138,8 @@ inline Setting ResolveGdrcopy(
   return {true, result.description + (choice == Choice::kOn ? "; --gdrcopy" : "; default")};
 }
 
-// Steps per graph of the in-graph lstm_l kernel: given (1 or even), or by default 8 (with GDRCopy the most throughput
-// on the bare-metal RTX PRO 6000 and GH200 at no P99 cost; without it level with or ahead of 2).
+// Steps per graph of the in-graph lstm_l kernel: given (1 or even), or kDefaultStepsPerGraph: more steps per graph
+// launch for throughput, at no cost in latency.
 inline unsigned ResolveStepsPerGraph(std::optional<int> given, bool in_graph) {
   if (given) {
     if (!in_graph) {
@@ -136,6 +154,19 @@ inline unsigned ResolveStepsPerGraph(std::optional<int> given, bool in_graph) {
     return 1;
   }
   return kDefaultStepsPerGraph;
+}
+
+/// The start of the output file names, to which Benchmark::Save appends `<instance>.npy`: `--output-prefix` when given
+/// (any string; a harness's own naming), otherwise `<model>.<num_instances>.`.
+inline std::string OutputFilePrefix(
+    std::optional<std::string> const &given, std::string const &model_name, std::string const &num_instances) {
+  if (given) {
+    if (given->empty() || given->find('/') != std::string::npos) {
+      throw std::invalid_argument("--output-prefix must be a non-empty file name prefix, without '/'");
+    }
+    return *given;
+  }
+  return model_name + "." + num_instances + ".";
 }
 
 }  // namespace nvidia::quant::lowlat_infer::run_defaults

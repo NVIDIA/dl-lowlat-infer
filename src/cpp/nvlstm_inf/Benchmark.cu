@@ -17,6 +17,7 @@
 #include "Benchmark.cuh"
 #include "DataIterator.h"
 #include "ModelDef.h"
+#include "ModelRegistry.h"
 
 namespace nvidia::quant::lowlat_infer {
 
@@ -91,20 +92,39 @@ std::unique_ptr<ModelInstance> Benchmark::InitModel(
       if (use_precompute_green_context_) {
         cuda_envs_.push_back(
             std::make_unique<CudaEnv>(
-                false, true, config.use_gdrcopy, green_contexts_[i], green_contexts_.back(), core_id));
+                false,
+                true,
+                config.use_gdrcopy,
+                green_contexts_[i],
+                green_contexts_.back(),
+                core_id,
+                config.host_coherent));
       } else {
         cuda_envs_.push_back(
-            std::make_unique<CudaEnv>(false, true, config.use_gdrcopy, green_contexts_[i], nullptr, core_id));
+            std::make_unique<CudaEnv>(
+                false, true, config.use_gdrcopy, green_contexts_[i], nullptr, core_id, config.host_coherent));
       }
     } else {
-      cuda_envs_.push_back(std::make_unique<CudaEnv>(false, true, config.use_gdrcopy));
+      cuda_envs_.push_back(
+          std::make_unique<CudaEnv>(false, true, config.use_gdrcopy, nullptr, nullptr, -1, config.host_coherent));
     }
     models[j] = ModelInstance::CreateModel(model_def, *cuda_envs_.back(), batch_size, config);
   }
   std::unique_ptr<util::DataSampler> seq;
   std::size_t n_samples = (config.Precision() == 32) ? data32.Shape().at(0) : data16.Shape().at(0);
+  if (!models.at(0)->Sliding()) {
+    // A full-window model reads rows j .. j + steps - 1 on every inference: the sampler draws the window starts.
+    auto const num_steps = models.at(0)->NumSteps();
+    if (n_samples < num_steps) throw std::invalid_argument("fewer data rows than a full window's steps");
+    n_samples -= num_steps - 1;
+  }
   if (sampler_config.sampler_type == SamplerType::Random) {
     seq = std::make_unique<util::RandomSampler>(sampler_config.base_seed, i, n_samples);
+  } else if (sampler_config.sampler_type == SamplerType::Extension) {
+    auto const *factory = FindSampler(sampler_config.extension);
+    if (factory == nullptr) throw std::invalid_argument("no sampler " + sampler_config.extension + " is registered");
+    seq = (*factory)(sampler_config.base_seed, i, n_samples);
+    if (!seq) throw std::runtime_error("sampler " + sampler_config.extension + " returned no sampler");
   } else {
     seq = std::make_unique<util::RingSampler>(sampler_config.base_seed, i, n_samples);
   }

@@ -1,26 +1,36 @@
 # Exchange between CTAs
 
 When one model runs on several CTAs, every CTA computes some of a layer's units, and the next layer needs all of them:
-after each layer, every CTA's hidden values have to reach every CTA. The kernels in this repository do that in these
-ways.
+after each layer, every CTA's hidden values have to reach every CTA. The kernels in this repository use four ways to
+do that:
 
-| Kernel | Exchange | Where |
+| Exchange | Where | Used by |
 |---|---|---|
-| device-wide `lstm_l` (`gemv_lstm_dev_impl.cu`) | plain stores to global memory, `grid.sync()`, every CTA reads all units | the whole grid (cooperative launch) |
-| TBC `lstm_m` (`gemv_lstm_tbc_impl.cu`) | each CTA stores its values into every CTA's shared memory (DSMEM, `cluster.map_shared_rank`), then `cluster.sync()` | one thread block cluster |
-| TBC `lstm_m` with `TBC_USE_MBARRIER` | the same stores as `st.async`, each completing on the receiver's mbarrier, which the receiver waits on | one thread block cluster |
-| FP16 register-resident `lstm_m` (`fp16_reg/`, `USE_FP16_REG_KERNELS`; `dsmem_exchange`) | each CTA stores its values into every CTA's shared memory as `st.async`, completing on the receiver's mbarrier (one per parity of the exchange) | one thread block cluster |
-| FP16 register-resident `lstm_l` (`fp16_reg/`, `USE_FP16_REG_KERNELS`) | tagged words in global memory, one copy per group of CTAs; no barrier | the whole grid (cooperative launch) |
+| plain stores to global memory, `grid.sync()`, every CTA reads all units | the whole grid (cooperative launch) | device-wide `lstm_l` |
+| each CTA stores its values into every CTA's shared memory (DSMEM, `cluster.map_shared_rank`), then `cluster.sync()` | one thread block cluster | TBC `lstm_m` without `TBC_USE_MBARRIER` |
+| each CTA stores its values into every CTA's shared memory as `st.async`, each store completing on the receiver's mbarrier, which the receiver waits on; no cluster barrier | one thread block cluster | FP16 register-resident `lstm_m` (default); TBC `lstm_m` with `TBC_USE_MBARRIER` |
+| tagged words in global memory; no barrier | the whole grid (cooperative launch) | FP16 register-resident `lstm_l` (default; one copy per group of 4 CTAs); FP16 register-resident `lstm_m` with `FP16_REG_M_DSMEM=0` |
+
+The kernels: the FP16 register-resident kernels in `fp16_reg/`, built by default (`USE_FP16_REG_KERNELS`), and the TBC
+(thread block cluster) `lstm_m` in `gemv_lstm_tbc_impl.cu` and device-wide `lstm_l` in `gemv_lstm_dev_impl.cu`. FP16
+runs use the register-resident kernels: `lstm_m` if the CTAs of all its instances fit the device at once, `lstm_l` if
+its CTAs fit. The cluster and device-wide kernels (`ss_gemv_impl/`) run FP32 (`lstm_m`; the device-wide `lstm_l`
+kernel is FP16 only), FP16 in a build without the register kernels, and FP16 where the register-resident kernel does not
+fit or the model is launched per inference (more than 16 instances of `lstm_m`, 8 on compute capability 9.x to 11.x);
+there the TBC kernel exchanges with `cluster.sync()` unless built with `TBC_USE_MBARRIER`.
 
 A thread block cluster holds at most 8 CTAs portably, so DSMEM and mbarriers serve `lstm_m`; `lstm_l` needs more CTAs
-than a cluster holds and exchanges through global memory. The FP16 register-resident `lstm_m` can also exchange tagged
-words in global memory (`FP16_REG_M_DSMEM=0`). Tagged words are not limited to one cluster, so they allow more than 8
-CTAs, which for some larger models is faster than 8 CTAs in one cluster.
+than a cluster holds and exchanges through global memory. Tagged words are not limited to one cluster, so they allow
+more than 8 CTAs, which for some larger models is faster than 8 CTAs in one cluster.
 
 ## Tagged words
 
-The FP16 register-resident kernel on several CTAs never waits on a barrier between layers; everything its CTAs pass to
-each other is a tagged word (`fp16_reg/gemv_lstm_tagged_word.cuh`, the layout in `Fp16_reg_exchange_layout`):
+The FP16 register-resident `lstm_l`, and `lstm_m` built with `FP16_REG_M_DSMEM=0`, never wait on a barrier between
+layers; everything their CTAs pass to each other is a tagged word (`fp16_reg/gemv_lstm_tagged_word.cuh`, the layout in
+`Fp16_reg_exchange_layout`). The default `lstm_m` passes the hidden state through DSMEM with mbarriers instead (table
+above); its go word, input and output parts are tagged words as well. The idea
+comes from the LL (low-latency) protocol of NCCL, whose receivers poll data and flag from one load
+([`readLL`](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/device/prims_ll.h#L113)):
 
 - **Tagged word.** 8 bytes: a 32-bit payload and a 32-bit epoch, written with one relaxed store. An aligned 8-byte
   access is single-copy atomic, so a reader that sees the epoch it waits for also holds that store's payload: no
@@ -58,9 +68,11 @@ as much as the barrier. Three ways to do one exchange (every CTA ends up with ev
   CTA stores its words into every group's copy (more stores) and polls only its own group's copy (fewer readers per
   word). This is the FP16 register-resident kernel's scheme.
 
-The exchange alone, with a standalone benchmark (not in this repository) on an RTX PRO 6000 Blackwell (188 SMs,
-2272 MHz; 100,000 exchanges, median of 3 runs; each exchange also includes a block barrier and the packing and reading
-of the words, about 0.03 us without any exchange), at the `lstm_l` size; mean (P99) per exchange in us:
+### The exchange alone
+
+A standalone benchmark (not in this repository) times only the exchange, at the `lstm_l` size: 100,000 exchanges,
+median of 3 runs, on an RTX PRO 6000 Blackwell (188 SMs, 2272 MHz). Each exchange also includes a block barrier and the
+packing and reading of the words, about 0.03 us without any exchange. Mean (P99) per exchange in us:
 
 | CTAs x units per CTA | `grid.sync()` | tagged words, one copy | tagged words, one copy per group |
 |---|---|---|---|
@@ -77,7 +89,16 @@ What this comparison does not show:
   buffer. Only cooperative groups' `grid.sync()` was measured, not a software grid barrier tuned for this case.
 - **No compute between exchanges.** In the benchmark all CTAs reach every exchange at about the same time. In a kernel
   the CTAs arrive with some skew, and both schemes wait for the slowest CTA's words; how much of the difference
-  remains depends on the kernel.
-- **In a kernel it can come out the other way.** In the device-wide `lstm_l` kernel (184 CTAs, one tagged copy instead
-  of `grid.sync()`), the exchange cost about 0.1 us more per exchange than `grid.sync()` with the pollers spinning,
-  and 0.03 us more with a 128 ns backoff between polls (with a better P99).
+  remains depends on the kernel (next section).
+
+### In the kernels
+
+- **FP16 register-resident `lstm_l`** (92 CTAs, three exchanges per step): an experimental build (not in this
+  repository) replaced the tagged words with plain stores and `grid.sync()`, with otherwise the same kernel and
+  bit-identical outputs. Each step took 1.38 us longer, about 0.46 us per exchange; one tagged copy for all 92 CTAs
+  instead of one per group of 4 took 0.92 us longer. Mean latency, 5 runs of 30 s each, RTX PRO 6000 Blackwell Server
+  Edition (600 W) with the SM clock locked at its maximum, 2430 MHz. About half of the standalone difference survives
+  the skew between CTAs.
+- **Device-wide `lstm_l`** (184 CTAs): replacing `grid.sync()` with one tagged copy cost about 0.1 us more per
+  exchange with the pollers spinning, and 0.03 us more with a 128 ns backoff between polls (with a better P99). With
+  184 CTAs polling one copy, a single copy is no faster than the barrier, as in the table above.

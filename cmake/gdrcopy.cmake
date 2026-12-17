@@ -1,16 +1,13 @@
 include(FetchContent)
 
-# Use FetchContent to download gdrcopy source to _deps/
+# Use FetchContent to download gdrcopy source to _deps/. GDRCopy builds with make, not CMake (below): a SOURCE_SUBDIR
+# without a CMakeLists.txt makes FetchContent_MakeAvailable download it without adding it as a subdirectory.
 FetchContent_Declare(
     gdrcopy
     GIT_REPOSITORY https://github.com/NVIDIA/gdrcopy.git
-    GIT_TAG v2.6)
-
-FetchContent_GetProperties(gdrcopy)
-if(NOT gdrcopy_POPULATED)
-    FetchContent_Populate(gdrcopy)
-    # gdrcopy uses Makefile, not CMake, so we can't use add_subdirectory
-endif()
+    GIT_TAG v2.6
+    SOURCE_SUBDIR no-cmake-build)
+FetchContent_MakeAvailable(gdrcopy)
 
 # Set up paths - source in _deps, build output also in _deps
 set(GDRCOPY_SOURCE_DIR ${gdrcopy_SOURCE_DIR})
@@ -76,7 +73,7 @@ target_link_directories(gdrcopy INTERFACE ${GDRCOPY_LIB_DIR})
 # /app/gdrcopy
 set(GDRCOPY_INSTALL_DIR
     "../gdrcopy"
-    CACHE PATH "Installation directory for gdrcopy (relative to CMAKE_INSTALL_PREFIX)")
+    CACHE STRING "Installation directory for gdrcopy (relative to CMAKE_INSTALL_PREFIX)")
 
 # Determine absolute install path for display and RPATH
 if(IS_ABSOLUTE ${GDRCOPY_INSTALL_DIR})

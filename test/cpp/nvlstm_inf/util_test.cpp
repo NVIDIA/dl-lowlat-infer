@@ -5,14 +5,14 @@
  */
 /* clang-format on */
 
+#include <chrono>
 #include <filesystem>
 #include <gtest/gtest.h>
 #include <nvlstm_inf/util.h>
+#include <thread>
 #include <vector>
 
-#ifndef TEST_RESOURCES_DIR
-#error "Define TEST_RESOURCES_DIR"
-#endif
+#include "test_helpers.h"
 
 using namespace nvidia::quant::lowlat_infer::util;
 
@@ -21,37 +21,51 @@ TEST(UtilTest, StateCheck) {
   EXPECT_THROW(StateCheck(false), std::runtime_error);
 }
 
+namespace {
+
+// A 5 x 3 row-major array with element (r, c) = 10 r + c + 0.5, saved in `dir`.
+std::filesystem::path SaveRowsCols(std::filesystem::path const &dir, std::size_t n_rows, std::size_t n_cols) {
+  Vector32 data(n_rows * n_cols);
+  for (std::size_t r = 0; r < n_rows; ++r) {
+    for (std::size_t c = 0; c < n_cols; ++c) data[r * n_cols + c] = 10.0f * r + c + 0.5f;
+  }
+  auto path = dir / "rows_cols.npy";
+  SaveData(path.c_str(), ShapeVector{n_rows, n_cols}, data);
+  return path;
+}
+
+}  // namespace
+
 TEST(UtilTest, LoadData) {
   ShapeVector shape;
   EXPECT_ANY_THROW(LoadData("not_existing.npy", &shape));
-  auto path = std::filesystem::path(TEST_RESOURCES_DIR);
-  path /= "lstm_s.npy";
-  ASSERT_TRUE(std::filesystem::exists(path));
+  nvidia::quant::lowlat_infer::test::TempDir const tmp;
+  auto constexpr n_rows = 5;
+  auto constexpr n_cols = 3;
+  auto const path = SaveRowsCols(tmp.Path(), n_rows, n_cols);
   auto const data = LoadData(path.c_str(), &shape);
-  EXPECT_EQ(shape.size(), 2);
-  auto constexpr n_rows = 65664;
+  ASSERT_EQ(shape.size(), 2);
   EXPECT_EQ(shape[0], n_rows);
-  auto constexpr n_cols = 128;
   EXPECT_EQ(shape[1], n_cols);
-  EXPECT_EQ(data.size(), n_rows * n_cols);
-  EXPECT_FLOAT_EQ(data[0], 1.3001157);
-  EXPECT_FLOAT_EQ(data[n_cols - 1], 1.9756641);
+  ASSERT_EQ(data.size(), n_rows * n_cols);
   // row major layout
-  EXPECT_FLOAT_EQ(data[42 * n_cols + 28], 1.4296954);
+  for (std::size_t r = 0; r < n_rows; ++r) {
+    for (std::size_t c = 0; c < n_cols; ++c) EXPECT_EQ(data[r * n_cols + c], 10.0f * r + c + 0.5f) << r << "," << c;
+  }
 }
 
 TEST(UtilTest, Tensor32) {
-  auto path = std::filesystem::path(TEST_RESOURCES_DIR);
-  path /= "lstm_s.npy";
-  ASSERT_TRUE(std::filesystem::exists(path));
+  nvidia::quant::lowlat_infer::test::TempDir const tmp;
+  auto constexpr n_rows = 5;
+  auto constexpr n_cols = 3;
+  auto const path = SaveRowsCols(tmp.Path(), n_rows, n_cols);
   auto tensor = Tensor32::Load(path.c_str());
   auto &shape = tensor.Shape();
-  EXPECT_EQ(shape.size(), 2);
-  auto constexpr n_rows = 65664;
+  ASSERT_EQ(shape.size(), 2);
   EXPECT_EQ(shape[0], n_rows);
-  auto constexpr n_cols = 128;
   EXPECT_EQ(shape[1], n_cols);
-  EXPECT_EQ(tensor.Data().size(), n_rows * n_cols);
+  ASSERT_EQ(tensor.Data().size(), n_rows * n_cols);
+  EXPECT_EQ(tensor.Data()[1 * n_cols + 2], 12.5f);
 }
 
 TEST(UtilTest, RandomSampler) {
@@ -113,6 +127,32 @@ TEST(UtilTest, SingleProducerSingleConsumer) {
   spsc.NotifyProduced();
   EXPECT_TRUE(spsc.TryConsume());
   EXPECT_FALSE(spsc.TryConsume());
+}
+
+TEST(UtilTest, SemaphoreTryAcquireWhileReleased) {
+  // One thread releases while this one takes the tokens: once can_acquire() holds, try_acquire() must succeed, since
+  // nothing else takes them. Reap() relies on this with a reaper thread and several models per instance.
+  Semaphore semaphore{0};
+  unsigned int constexpr kTokens = 1'000'000;
+  std::thread releaser{[&semaphore] {
+    for (unsigned int i = 0; i < kTokens; ++i) semaphore.release();
+  }};
+  unsigned int taken = 0;
+  unsigned int failed = 0;
+  // bounded: a try_acquire() that never succeeds fails the test instead of hanging it
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+  while (taken < kTokens && std::chrono::steady_clock::now() < deadline) {
+    if (semaphore.can_acquire()) {
+      if (semaphore.try_acquire()) {
+        ++taken;
+      } else {
+        ++failed;
+      }
+    }
+  }
+  releaser.join();
+  EXPECT_EQ(taken, kTokens);
+  EXPECT_EQ(failed, 0u);
 }
 
 TEST(UtilTest, ClockResolution) {

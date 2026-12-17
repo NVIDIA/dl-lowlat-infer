@@ -225,6 +225,12 @@ bool CudaEnv::NativeAtomicSupported() {
   return props.hostNativeAtomicSupported > 0;
 }
 
+bool CudaEnv::HostMemoryCoherent() {
+  int value = 0;
+  CudaCheck(cudaDeviceGetAttribute(&value, cudaDevAttrPageableMemoryAccessUsesHostPageTables, GetDevice()));
+  return value != 0;
+}
+
 std::size_t CudaEnv::MaxDynamicSharedMemory() {
   auto const device = GetDevice();
   cudaDeviceProp props{};

@@ -111,7 +111,7 @@ class ModelSingleStep : public ModelSingleStepBase<TData> {
   // cublasLt interface
   bool use_cublas_lt_ = false;
   cex::DevicePtr<char*> workspace_lt_;
-  // The heuristic's first pick without workspace.  Allowing workspace makes it prefer split-K with a separate
+  // The heuristic's first pick without workspace. Allowing workspace makes it prefer split-K with a separate
   // reduction kernel, which is slower for the small precompute GEMMs.
   size_t workspace_lt_bytes_ = 0;
   static constexpr int MAX_HEUR_RES_ = 4;
